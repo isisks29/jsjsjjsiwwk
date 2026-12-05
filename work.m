@@ -16,7 +16,6 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #import <mach/vm_map.h>
 #import <mach/vm_prot.h>
 #import <sys/mman.h>
@@ -493,9 +492,9 @@ static BOOL vx_hook_compare(uintptr_t base) {
     uintptr_t gpage = slot & ~((uintptr_t)ps - 1u);
     if (mprotect((void *)gpage, (size_t)ps, PROT_READ | PROT_WRITE) != 0) {
         int e1 = errno;
-        kern_return_t kr = mach_vm_protect(mach_task_self(), (mach_vm_address_t)gpage,
-                                           (mach_vm_size_t)ps, FALSE,
-                                           VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+        kern_return_t kr = vm_protect(mach_task_self(), (vm_address_t)gpage,
+                                      (vm_size_t)ps, FALSE,
+                                      VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
         if (kr != KERN_SUCCESS) {
             g_mprotect_errno = e1;
             return NO;
