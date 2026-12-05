@@ -454,6 +454,9 @@ static void dx_vc_dump(NSMutableString *s, UIViewController *vc, int depth, int 
 }
 
 static void dx_classes_init(void);
+static void dx_img_cache(void);
+static void dx_sel_report(NSMutableString *s, const char *selName);
+static void dx_stub_probe(NSMutableString *s, uintptr_t off);
 static void dx_alert_probe(NSMutableString *s);
 static void dx_image_classes(NSMutableString *s);
 
@@ -602,6 +605,12 @@ static NSString *dx_build(void) {
             dx_vc_dump(s, kw.rootViewController, 0, &budget);
         }
         dx_classes_init();
+        dx_img_cache();
+        dx_sel_report(s, "v59341b48b7a63c:");
+        dx_stub_probe(s, 0x1036CD0u);
+        dx_stub_probe(s, 0x1036CE8u);
+        dx_stub_probe(s, 0x1036CF4u);
+        dx_stub_probe(s, 0x1036D18u);
         id m1 = dx_manager();
         id m2 = dx_manager();
         [s appendFormat:@"manager_ptr=%p same=%d\n", (__bridge void *)m1, (m1 != nil && m1 == m2) ? 1 : 0];
@@ -653,6 +662,8 @@ static void dx_publish(BOOL copy_now) {
 
 static Class *g_all_classes = NULL;
 static unsigned int g_all_count = 0;
+static Class g_img_classes[64];
+static int g_img_count = -1;
 
 static void dx_classes_init(void) {
     if (g_all_classes != NULL) return;
@@ -661,6 +672,18 @@ static void dx_classes_init(void) {
     if (list == NULL) return;
     g_all_classes = list;
     g_all_count = n;
+}
+
+static void dx_img_cache(void) {
+    if (g_img_count >= 0) return;
+    g_img_count = 0;
+    if (g_all_classes == NULL || g_scan_path[0] == 0) return;
+    for (unsigned int i = 0; i < g_all_count && g_img_count < 64; i++) {
+        const char *img = class_getImageName(g_all_classes[i]);
+        if (img != NULL && strcmp(img, g_scan_path) == 0) {
+            g_img_classes[g_img_count++] = g_all_classes[i];
+        }
+    }
 }
 
 static void dx_obj_class_name(uintptr_t p, char *out, size_t cap) {
@@ -761,6 +784,92 @@ static void dx_list_methods(NSMutableString *s, Class cls, const char *tag) {
     if (ms != NULL) free(ms);
 }
 
+static void dx_class_info(NSMutableString *s, Class c, const char *tag) {
+    if (c == NULL) return;
+    [s appendFormat:@"%s cls=%s super=%s\n", tag, class_getName(c),
+        class_getSuperclass(c) != NULL ? class_getName(class_getSuperclass(c)) : "?"];
+    unsigned int mn = 0;
+    Method *ms = class_copyMethodList(c, &mn);
+    [s appendFormat:@"%s im=%u\n", tag, mn];
+    for (unsigned int i = 0; i < mn && i < 60; i++) {
+        uintptr_t imp = (uintptr_t)method_getImplementation(ms[i]);
+        long off = (g_base != 0 && imp >= g_base) ? (long)(imp - g_base) : -1;
+        const char *enc = method_getTypeEncoding(ms[i]);
+        [s appendFormat:@"%s m %s off=0x%lx enc=%s\n", tag,
+            sel_getName(method_getName(ms[i])), (unsigned long)off,
+            enc != NULL ? enc : "?"];
+    }
+    if (ms != NULL) free(ms);
+    unsigned int n = 0;
+    Ivar *ivs = class_copyIvarList(c, &n);
+    [s appendFormat:@"%s iv=%u\n", tag, n];
+    for (unsigned int i = 0; i < n && i < 35; i++) {
+        const char *t = ivar_getTypeEncoding(ivs[i]);
+        [s appendFormat:@"%s iv %s %s off=%ld\n", tag,
+            ivar_getName(ivs[i]) != NULL ? ivar_getName(ivs[i]) : "?",
+            t != NULL ? t : "?", (long)ivar_getOffset(ivs[i])];
+    }
+    if (ivs != NULL) free(ivs);
+}
+
+static void dx_sel_report(NSMutableString *s, const char *selName) {
+    [s appendFormat:@"sel %s\n", selName];
+    if (g_img_count <= 0) {
+        [s appendString:@" sel none\n"];
+        return;
+    }
+    int found = 0;
+    for (int i = 0; i < g_img_count; i++) {
+        Class c = g_img_classes[i];
+        unsigned int mn = 0;
+        Method *ms = class_copyMethodList(c, &mn);
+        for (unsigned int k = 0; k < mn; k++) {
+            const char *nm = sel_getName(method_getName(ms[k]));
+            if (nm == NULL || strcmp(nm, selName) != 0) continue;
+            uintptr_t imp = (uintptr_t)method_getImplementation(ms[k]);
+            long off = (g_base != 0 && imp >= g_base) ? (long)(imp - g_base) : -1;
+            const char *enc = method_getTypeEncoding(ms[k]);
+            [s appendFormat:@" owner %s off=0x%lx enc=%s\n", class_getName(c),
+                (unsigned long)off, enc != NULL ? enc : "?"];
+            [s appendFormat:@" owner_singleton=%d\n",
+                class_getClassMethod(c, sel_registerName("sharedInstance")) != NULL ? 1 : 0];
+            dx_class_info(s, c, "ownercls");
+            found++;
+        }
+        if (ms != NULL) free(ms);
+    }
+    if (found == 0) [s appendString:@" owner none\n"];
+}
+
+static void dx_stub_probe(NSMutableString *s, uintptr_t off) {
+    if (g_base == 0) return;
+    uintptr_t stub = g_base + off;
+    uint32_t w[2] = {0, 0};
+    if (!dx_read(w, stub, sizeof(w))) return;
+    uint32_t adrp = w[0];
+    uint32_t ldr = w[1];
+    if ((adrp & 0x9F000000u) != 0x90000000u) return;
+    if ((ldr & 0xFFC00000u) != 0xF9400000u) return;
+    int64_t imm = (int64_t)((adrp >> 5) & 0x7FFFFu) << 2;
+    imm |= (adrp >> 29) & 0x3u;
+    if (imm & (1LL << 20)) imm |= ~((1LL << 21) - 1);
+    uintptr_t page = (stub & ~0xFFFULL) + ((uintptr_t)imm << 12);
+    uintptr_t slot = page + ((uintptr_t)((ldr >> 10) & 0xFFFu) * 8u);
+    void *ptr = NULL;
+    if (!dx_read(&ptr, slot, sizeof(ptr))) return;
+    Dl_info di;
+    const char *nm = "?";
+    const char *im = "?";
+    long poff = -1;
+    if (ptr != NULL && dladdr(ptr, &di) != 0) {
+        if (di.dli_sname != NULL) nm = di.dli_sname;
+        if (di.dli_fname != NULL) im = di.dli_fname;
+        poff = (long)((uintptr_t)ptr - (uintptr_t)di.dli_fbase);
+    }
+    [s appendFormat:@" stub 0x%lx slot=0x%lx ptr=%p %s+0x%lx sym=%s\n",
+        (unsigned long)off, (unsigned long)slot, ptr, im, (unsigned long)poff, nm];
+}
+
 static void dx_alert_probe(NSMutableString *s) {
     UIWindow *kw = dx_key_window();
     if (kw == nil) return;
@@ -852,11 +961,27 @@ static void dx_alert_probe(NSMutableString *s) {
                 char cname[96];
                 cname[0] = 0;
                 dx_obj_class_name(cap[k], cname, sizeof(cname));
-                [s appendFormat:@"  cap%d=0x%lx cls=%s mgr=%d ac=%d act=%d\n", k,
-                    (unsigned long)cap[k], cname[0] != 0 ? cname : "?",
+                uintptr_t cisa = 0;
+                dx_read(&cisa, cap[k], sizeof(cisa));
+                [s appendFormat:@"  cap%d=0x%lx isa=0x%lx cls=%s mgr=%d ac=%d act=%d\n", k,
+                    (unsigned long)cap[k], (unsigned long)cisa, cname[0] != 0 ? cname : "?",
                     (cap[k] != 0 && (void *)cap[k] == (__bridge void *)mgr) ? 1 : 0,
                     (cap[k] != 0 && (void *)cap[k] == (__bridge void *)ac) ? 1 : 0,
                     (cap[k] != 0 && (void *)cap[k] == (__bridge void *)a) ? 1 : 0];
+                if (k == 1 && cap[k] != 0 && cname[0] == 0) {
+                    uintptr_t bf[5] = {0, 0, 0, 0, 0};
+                    if (dx_read(bf, cap[k], sizeof(bf))) {
+                        [s appendFormat:@"  byref isa=0x%lx fwd=0x%lx meta=0x%lx\n",
+                            (unsigned long)bf[0], (unsigned long)bf[1], (unsigned long)bf[2]];
+                        for (int j = 0; j < 2; j++) {
+                            char bn[96];
+                            bn[0] = 0;
+                            dx_obj_class_name(bf[3 + j], bn, sizeof(bn));
+                            [s appendFormat:@"  bypayload%d=0x%lx cls=%s\n", j,
+                                (unsigned long)bf[3 + j], bn[0] != 0 ? bn : "?"];
+                        }
+                    }
+                }
                 if (i == 0 && k < 2 && cname[0] != 0 && strncmp(cname, "_0x", 3) == 0) {
                     dx_dump_ivars(s, (__bridge id)(void *)cap[k], "capobj");
                     if (k == 0) dx_list_methods(s, object_getClass((__bridge id)(void *)cap[k]), "capcls");
