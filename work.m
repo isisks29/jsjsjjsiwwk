@@ -50,6 +50,8 @@ static int g_scan_count = 0;
 static volatile int g_hit_site = 0;
 static volatile int g_hit_fixed = 0;
 static volatile int g_hit_other = 0;
+static BOOL g_force_done = NO;
+static NSString *g_snap_pre = nil;
 #define DX_RET_MAX 32
 static uintptr_t g_ret_addrs[DX_RET_MAX];
 static int g_ret_counts[DX_RET_MAX];
@@ -293,6 +295,164 @@ static int vx_compare(const void *a, const void *b, uintptr_t n) {
     return 1;
 }
 
+static id dx_manager(void) {
+    Class cls = NSClassFromString(@"_0xA7F3B2E9");
+    if (cls == NULL) return nil;
+    SEL sel = sel_registerName("sharedInstance");
+    Method m = class_getClassMethod(cls, sel);
+    if (m == NULL) return nil;
+    IMP imp = method_getImplementation(m);
+    if (imp == NULL) return nil;
+    id (*f)(id, SEL) = (id (*)(id, SEL))imp;
+    return f((id)cls, sel);
+}
+
+static NSString *dx_call0(id inst, Method m) {
+    if (inst == nil || m == NULL) return @"?";
+    const char *enc = method_getTypeEncoding(m);
+    IMP imp = method_getImplementation(m);
+    SEL sel = method_getName(m);
+    if (enc == NULL || imp == NULL || enc[0] == 0) return @"?";
+    switch (enc[0]) {
+        case 'B': {
+            BOOL (*f)(id, SEL) = (BOOL (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"B=%d", f(inst, sel) ? 1 : 0];
+        }
+        case 'c': {
+            signed char (*f)(id, SEL) = (signed char (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"c=%d", (int)f(inst, sel)];
+        }
+        case 'C': {
+            unsigned char (*f)(id, SEL) = (unsigned char (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"C=%u", (unsigned)f(inst, sel)];
+        }
+        case 's': {
+            short (*f)(id, SEL) = (short (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"s=%d", (int)f(inst, sel)];
+        }
+        case 'S': {
+            unsigned short (*f)(id, SEL) = (unsigned short (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"S=%u", (unsigned)f(inst, sel)];
+        }
+        case 'i': {
+            int (*f)(id, SEL) = (int (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"i=%d", f(inst, sel)];
+        }
+        case 'I': {
+            unsigned int (*f)(id, SEL) = (unsigned int (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"I=%u", f(inst, sel)];
+        }
+        case 'q': {
+            long long (*f)(id, SEL) = (long long (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"q=%lld", f(inst, sel)];
+        }
+        case 'Q': {
+            unsigned long long (*f)(id, SEL) = (unsigned long long (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"Q=%llu", f(inst, sel)];
+        }
+        case 'd': {
+            double (*f)(id, SEL) = (double (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"d=%.6f", f(inst, sel)];
+        }
+        case 'f': {
+            float (*f)(id, SEL) = (float (*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"f=%.4f", (double)f(inst, sel)];
+        }
+        case '@': {
+            id (*f)(id, SEL) = (id (*)(id, SEL))imp;
+            id v = f(inst, sel);
+            if (v == nil) return @"@=nil";
+            NSString *desc = [v description];
+            if (desc == nil) desc = @"?";
+            if (desc.length > 90) desc = [[desc substringToIndex:90] stringByAppendingString:@"..."];
+            return [NSString stringWithFormat:@"@=%@ %@", NSStringFromClass([v class]), desc];
+        }
+        case '#': {
+            Class (*f)(id, SEL) = (Class (*)(id, SEL))imp;
+            Class c = f(inst, sel);
+            return [NSString stringWithFormat:@"#=%s", c != NULL ? class_getName(c) : "nil"];
+        }
+        case '^': {
+            void *(*f)(id, SEL) = (void *(*)(id, SEL))imp;
+            return [NSString stringWithFormat:@"^=%p", f(inst, sel)];
+        }
+        default:
+            return @"(skip)";
+    }
+}
+
+static BOOL dx_ivar(id inst, const char *name, void *out, size_t len) {
+    if (inst == nil || name == NULL || out == NULL) return NO;
+    Ivar iv = class_getInstanceVariable(object_getClass(inst), name);
+    if (iv == NULL) return NO;
+    uint8_t *p = (uint8_t *)(__bridge void *)inst;
+    memcpy(out, p + ivar_getOffset(iv), len);
+    return YES;
+}
+
+static void dx_snapshot(NSMutableString *s, const char *tag) {
+    id inst = dx_manager();
+    if (inst == nil) {
+        [s appendFormat:@"%s manager=nil\n", tag];
+        return;
+    }
+    uint8_t b0 = 0, b1 = 0;
+    int64_t q0 = 0;
+    double d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0;
+    void *strp = NULL, *t0 = NULL, *t1 = NULL;
+    dx_ivar(inst, "_ve812ee3e3eb4d9", &b0, 1);
+    dx_ivar(inst, "_vdf90d62172d013", &b1, 1);
+    dx_ivar(inst, "_v70b459a80cae67", &strp, sizeof(strp));
+    dx_ivar(inst, "_v7cf20e8503bfc7", &d0, 8);
+    dx_ivar(inst, "_vbeb11960684636", &q0, 8);
+    dx_ivar(inst, "_v6c41f643650233", &d1, 8);
+    dx_ivar(inst, "_v5d1c41cfcc8651", &d2, 8);
+    dx_ivar(inst, "_va845342ea7503b", &t0, sizeof(t0));
+    dx_ivar(inst, "_v7e0181f9970366", &d3, 8);
+    dx_ivar(inst, "_v142c34ab2e49b1", &d4, 8);
+    dx_ivar(inst, "_vbe224f470daac1", &t1, sizeof(t1));
+    [s appendFormat:@"%s iv b0=%d b1=%d q=%lld d24=%.3f d48=%.3f d56=%.3f d72=%.3f d80=%.3f\n",
+        tag, (int)b0, (int)b1, (long long)q0, d0, d1, d2, d3, d4];
+    [s appendFormat:@"%s ptr str=%p tA=%p tB=%p\n", tag, strp, t0, t1];
+    if (strp != NULL) {
+        __unsafe_unretained id ob = (__bridge id)strp;
+        NSString *desc = [ob description];
+        if (desc == nil) desc = @"?";
+        if (desc.length > 90) desc = [[desc substringToIndex:90] stringByAppendingString:@"..."];
+        [s appendFormat:@"%s str=%@ class=%@\n", tag, desc, NSStringFromClass([ob class])];
+    }
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(object_getClass(inst), &n);
+    for (unsigned int i = 0; i < n; i++) {
+        if (ms == NULL) break;
+        const char *nm = sel_getName(method_getName(ms[i]));
+        if (nm == NULL || strchr(nm, ':') != NULL) continue;
+        if (!(nm[0] == 'v' || strncmp(nm, "_0x", 3) == 0)) continue;
+        NSString *val = dx_call0(inst, ms[i]);
+        [s appendFormat:@"%s %s %s\n", tag, nm, val.UTF8String];
+    }
+    if (ms != NULL) free(ms);
+}
+
+static void dx_vc_dump(NSMutableString *s, UIViewController *vc, int depth, int *budget) {
+    if (vc == nil || depth > 6 || *budget <= 0) return;
+    *budget -= 1;
+    NSMutableString *pad = [NSMutableString string];
+    for (int i = 0; i < depth; i++) [pad appendString:@" "];
+    NSString *title = vc.title;
+    if (title.length > 40) title = [title substringToIndex:40];
+    [s appendFormat:@" vc %@%@", pad, NSStringFromClass([vc class])];
+    if (title.length > 0) [s appendFormat:@" "%@"", title];
+    [s appendFormat:@" loaded=%d\n", vc.isViewLoaded ? 1 : 0];
+    if (vc.presentedViewController != nil) {
+        dx_vc_dump(s, vc.presentedViewController, depth + 1, budget);
+    }
+    NSArray<UIViewController *> *kids = vc.children;
+    for (NSUInteger i = 0; i < kids.count; i++) {
+        dx_vc_dump(s, kids[i], depth + 1, budget);
+    }
+}
+
 static NSString *dx_build(void) {
     NSMutableString *s = [NSMutableString string];
     UIDevice *dev = [UIDevice currentDevice];
@@ -424,6 +584,20 @@ static NSString *dx_build(void) {
     }
     [s appendFormat:@"has_E4C8719B=%d\n", NSClassFromString(@"_0xE4C8719B") != nil ? 1 : 0];
 
+    if ([UIApplication sharedApplication] != nil) {
+        [s appendString:@"manager_now:\n"];
+        dx_snapshot(s, "now");
+        if (g_snap_pre != nil) {
+            [s appendFormat:@"pre_force:\n%@", g_snap_pre];
+        }
+        UIWindow *kw = dx_key_window();
+        if (kw != nil) {
+            [s appendString:@"vcs:\n"];
+            int budget = 48;
+            dx_vc_dump(s, kw.rootViewController, 0, &budget);
+        }
+    }
+
     [s appendString:@"callsites:\n"];
     int used[DX_RET_MAX];
     memset(used, 0, sizeof(used));
@@ -466,6 +640,51 @@ static void dx_publish(BOOL copy_now) {
     }
 }
 
+// 状态实验：调用两个布尔属性的 setter 置 YES；只改堆上对象字段，不碰代码段。
+static void dx_apply_bools(void) {
+    Class cls = NSClassFromString(@"_0xA7F3B2E9");
+    id inst = dx_manager();
+    if (cls == NULL || inst == nil) return;
+    const char *names[2] = {"setVe812ee3e3eb4d9:", "setVdf90d62172d013:"};
+    for (int i = 0; i < 2; i++) {
+        SEL sel = sel_registerName(names[i]);
+        Method m = class_getInstanceMethod(cls, sel);
+        if (m == NULL) continue;
+        const char *enc = method_getTypeEncoding(m);
+        IMP imp = method_getImplementation(m);
+        if (enc == NULL || imp == NULL) continue;
+        if (enc[0] == 'B') {
+            void (*f)(id, SEL, BOOL) = (void (*)(id, SEL, BOOL))imp;
+            f(inst, sel, YES);
+        } else if (enc[0] == 'c') {
+            void (*f)(id, SEL, signed char) = (void (*)(id, SEL, signed char))imp;
+            f(inst, sel, 1);
+        }
+    }
+}
+
+static void dx_reforce(int step) {
+    if (step >= 15) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        dx_apply_bools();
+        dx_reforce(step + 1);
+    });
+}
+
+static void dx_force_bools(void) {
+    if (g_force_done) return;
+    g_force_done = YES;
+    @autoreleasepool {
+        NSMutableString *pre = [NSMutableString string];
+        dx_snapshot(pre, "pre");
+        g_snap_pre = pre;
+        dx_apply_bools();
+        dx_publish(YES);
+        dx_reforce(0);
+    }
+}
+
 static void dx_show_alert(void) {
     static int tries = 0;
     if (tries >= 80) return;
@@ -488,7 +707,7 @@ static void dx_show_alert(void) {
         return;
     }
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断信息"
-                                                               message:@"已自动写入剪贴板。输入任意卡密并提交后，等 5 秒再粘贴回传。"
+                                                               message:@"诊断信息已自动写入剪贴板。约 8 秒后会做一次状态实验并持续重试；请关闭本提示后输入任意卡密提交，观察功能面板是否出现。剪贴板会持续更新，约一分钟后把最新内容发我即可。"
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"复制全部" style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
@@ -666,6 +885,10 @@ static void vx_install(uintptr_t base) {
     vx_hook_compare(base);
     dx_publish(YES);       // 写完之后再落一次，带上 hook 结果
     g_done = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        dx_force_bools();
+    });
 }
 
 static void vx_retry(void) {
