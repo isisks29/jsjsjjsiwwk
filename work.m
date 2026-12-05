@@ -12,6 +12,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <libkern/OSCacheControl.h>
 #import <sys/mman.h>
 #import <dispatch/dispatch.h>
 #import <stdint.h>
@@ -34,7 +35,7 @@ static BOOL vx_write(uintptr_t addr, const uint32_t *words, size_t count) {
     }
 
     memcpy((void *)addr, words, count * 4u);
-    __builtin___clear_cache((char *)addr, (char *)(addr + count * 4u));
+    sys_icache_invalidate((void *)addr, count * 4u);
 
     if (mprotect((void *)start, len, PROT_READ | PROT_EXEC) != 0) {
         NSLog(@"[work] mprotect(rx) restore failed at 0x%lx", (unsigned long)addr);
