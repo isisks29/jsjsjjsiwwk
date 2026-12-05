@@ -6,7 +6,7 @@ on:
       source:
         description: "要编译的 ObjC 源文件(仓库内相对路径)"
         required: false
-        default: "bypass.m"
+        default: "work.m"
       xcode:
         description: "Xcode 版本(留空用默认, 如 16.4)"
         required: false
@@ -14,7 +14,7 @@ on:
   push:
     branches: [ "main", "master" ]
     paths:
-      - "bypass.m"
+      - "work.m"
       - ".github/workflows/build.yml"
 
 permissions:
@@ -25,8 +25,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-bypass:
-    name: Compile bypass.dylib (iphoneos arm64)
+  build-work:
+    name: Compile work.dylib (iphoneos arm64)
     # 用你账号里可用的标签；不要写具体版本号
     runs-on: macos-latest
     timeout-minutes: 10
@@ -40,7 +40,7 @@ jobs:
 
       - name: Compile dynamic library (arm64, ObjC, ARC)
         run: |
-          SRC="${{ inputs.source != '' && inputs.source || 'bypass.m' }}"
+          SRC="${{ inputs.source != '' && inputs.source || 'work.m' }}"
           test -f "$SRC" || { echo "source not found: $SRC"; exit 1; }
           case "$SRC" in
             *.m) EXTRA="-fobjc-arc" ;;
@@ -56,20 +56,20 @@ jobs:
             -framework Security \
             -Wno-deprecated-declarations \
             $EXTRA \
-            -o bypass.dylib \
+            -o work.dylib \
             "$SRC"
-          ls -lh bypass.dylib
-          file bypass.dylib
+          ls -lh work.dylib
+          file work.dylib
 
       - name: Ad-hoc sign
-        run: codesign --force --sign - bypass.dylib
+        run: codesign --force --sign - work.dylib
 
       # 兜底：常规 Artifacts（下载一定是 zip）
       - name: Upload artifact (zip)
         uses: actions/upload-artifact@v4
         with:
-          name: bypass.dylib
-          path: bypass.dylib
+          name: work.dylib
+          path: work.dylib
           if-no-files-found: error
 
       # 正题：挂到 Release 附件，下载即 .dylib；没开写权限也不会让构建失败
@@ -79,7 +79,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="build-${{ github.run_number }}"
-          gh release create "$TAG" bypass.dylib \
+          gh release create "$TAG" work.dylib \
             --title "$TAG" \
             --notes "自动构建 · ${GITHUB_SHA:0:7}" \
             --target "${GITHUB_SHA}"
