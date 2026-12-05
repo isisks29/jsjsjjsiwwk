@@ -15,6 +15,7 @@
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach-o/nlist.h>
 #import <mach/mach.h>
 #import <mach/vm_map.h>
 #import <mach/vm_prot.h>
@@ -31,7 +32,7 @@ static BOOL g_alert_scheduled = NO;
 static uintptr_t g_base = 0;
 static uintptr_t g_fixed = 0;   // base + 0x160D60A
 static uintptr_t g_site = 0;    // base + 0x73033C（bl 的下一条）
-static int (*g_orig_compare)(const void *, const void *) = NULL;
+static int (*g_orig_compare)(const void *, const void *, uintptr_t) = NULL;
 
 static uintptr_t g_got = 0;
 static uint32_t g_stub_words[4] = {0, 0, 0, 0};
@@ -49,6 +50,10 @@ static int g_scan_count = 0;
 static volatile int g_hit_site = 0;
 static volatile int g_hit_fixed = 0;
 static volatile int g_hit_other = 0;
+#define DX_RET_MAX 32
+static uintptr_t g_ret_addrs[DX_RET_MAX];
+static int g_ret_counts[DX_RET_MAX];
+static int g_ret_n = 0;
 static NSInteger g_pb_change = 0;
 static NSString *g_diag = nil;
 
@@ -131,6 +136,118 @@ static BOOL dx_locate(uintptr_t base, uintptr_t addr, dx_region *out) {
     return NO;
 }
 
+typedef struct {
+    uint32_t symoff;
+    uint32_t nsyms;
+    uint32_t stroff;
+    uint32_t strsize;
+    uint32_t indirectoff;
+    uint32_t nindirectsyms;
+} dx_syminfo;
+
+static BOOL dx_symtab_info(uintptr_t base, dx_syminfo *out) {
+    if (base == 0 || out == NULL) return NO;
+    struct mach_header_64 mh;
+    if (!dx_read(&mh, base, sizeof(mh))) return NO;
+    if (mh.magic != MH_MAGIC_64) return NO;
+    memset(out, 0, sizeof(*out));
+    BOOL have_sym = NO;
+    BOOL have_dysym = NO;
+    uintptr_t cmd = base + sizeof(mh);
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        struct load_command lc;
+        if (!dx_read(&lc, cmd, sizeof(lc))) return NO;
+        if (lc.cmd == LC_SYMTAB) {
+            struct symtab_command sc;
+            if (!dx_read(&sc, cmd, sizeof(sc))) return NO;
+            out->symoff = sc.symoff;
+            out->nsyms = sc.nsyms;
+            out->stroff = sc.stroff;
+            out->strsize = sc.strsize;
+            have_sym = YES;
+        } else if (lc.cmd == LC_DYSYMTAB) {
+            struct dysymtab_command dc;
+            if (!dx_read(&dc, cmd, sizeof(dc))) return NO;
+            out->indirectoff = dc.indirectsymoff;
+            out->nindirectsyms = dc.nindirectsyms;
+            have_dysym = YES;
+        }
+        cmd += lc.cmdsize;
+    }
+    return have_sym && have_dysym;
+}
+
+// 通过 LC_DYSYMTAB 的间接符号表，解析 GOT 槽对应的导入符号名。
+static BOOL dx_slot_symbol(uintptr_t base, uintptr_t slot, char *buf, size_t buflen) {
+    if (base == 0 || buf == NULL || buflen < 2) return NO;
+    buf[0] = 0;
+    dx_syminfo si;
+    if (!dx_symtab_info(base, &si)) return NO;
+    struct mach_header_64 mh;
+    if (!dx_read(&mh, base, sizeof(mh))) return NO;
+    uintptr_t cmd = base + sizeof(mh);
+    for (uint32_t i = 0; i < mh.ncmds; i++) {
+        struct load_command lc;
+        if (!dx_read(&lc, cmd, sizeof(lc))) return NO;
+        if (lc.cmd == LC_SEGMENT_64) {
+            struct segment_command_64 sc;
+            if (!dx_read(&sc, cmd, sizeof(sc))) return NO;
+            uintptr_t sec = cmd + sizeof(sc);
+            for (uint32_t j = 0; j < sc.nsects; j++) {
+                struct section_64 se;
+                if (!dx_read(&se, sec, sizeof(se))) break;
+                uintptr_t ss = base + (uintptr_t)se.addr;
+                uintptr_t se_end = ss + (uintptr_t)se.size;
+                if (slot < ss || slot >= se_end) {
+                    sec += sizeof(se);
+                    continue;
+                }
+                uint32_t type = se.flags & 0xFFu;
+                if (type != 0x6u && type != 0x7u && type != 0x8u) return NO;
+                uint32_t stride = (type == 0x8u) ? se.reserved2 : 8u;
+                if (stride == 0) stride = 8u;
+                uint32_t idx = se.reserved1 + (uint32_t)((slot - ss) / stride);
+                if (idx >= si.nindirectsyms) return NO;
+                uint32_t isym = 0;
+                if (!dx_read(&isym, base + si.indirectoff + (uintptr_t)idx * 4u, 4)) return NO;
+                if (isym == 0 || isym >= si.nsyms) return NO;
+                struct nlist_64 nl;
+                if (!dx_read(&nl, base + si.symoff + (uintptr_t)isym * sizeof(struct nlist_64), sizeof(nl))) return NO;
+                uint32_t so = nl.n_un.n_strx;
+                if (so == 0 || so >= si.strsize) return NO;
+                size_t maxlen = buflen - 1;
+                if (maxlen > 240) maxlen = 240;
+                size_t rd = 0;
+                while (rd < maxlen) {
+                    char ch = 0;
+                    if (!dx_read(&ch, base + si.stroff + (uintptr_t)so + rd, 1)) break;
+                    if (ch == 0) break;
+                    buf[rd] = ch;
+                    rd++;
+                }
+                buf[rd] = 0;
+                return rd > 0;
+            }
+        }
+        cmd += lc.cmdsize;
+    }
+    return NO;
+}
+
+static void dx_note_ret(uintptr_t ret) {
+    for (int i = 0; i < g_ret_n; i++) {
+        if (g_ret_addrs[i] == ret) {
+            g_ret_counts[i]++;
+            return;
+        }
+    }
+    if (g_ret_n < DX_RET_MAX) {
+        g_ret_addrs[g_ret_n] = ret;
+        g_ret_counts[g_ret_n] = 1;
+        g_ret_n++;
+    }
+}
+
 static UIWindow *dx_key_window(void) {
     UIApplication *app = [UIApplication sharedApplication];
     UIWindow *fallback = nil;
@@ -160,8 +277,9 @@ static UIViewController *dx_top_vc(UIViewController *vc) {
     return cur;
 }
 
-static int vx_compare(const void *a, const void *b) {
+static int vx_compare(const void *a, const void *b, uintptr_t n) {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    dx_note_ret(ret);
     if (ret == g_site) {
         g_hit_site++;
         return 0;
@@ -171,7 +289,7 @@ static int vx_compare(const void *a, const void *b) {
         return 0;
     }
     g_hit_other++;
-    if (g_orig_compare) return g_orig_compare(a, b);
+    if (g_orig_compare) return g_orig_compare(a, b, n);
     return 1;
 }
 
@@ -189,6 +307,7 @@ static NSString *dx_build(void) {
 #endif
     [s appendFormat:@"ios=%@ model=%@ name=%@\n", dev.systemVersion, dev.model, dev.name];
     [s appendFormat:@"bundle=%@ exe=%@\n", bid != nil ? bid : @"?", exe != nil ? exe : @"?"];
+    [s appendFormat:@"hits site=%d fixed=%d other=%d\n", g_hit_site, g_hit_fixed, g_hit_other];
     [s appendFormat:@"target_base=0x%lx fixed=0x%lx site=0x%lx\n",
         (unsigned long)g_base, (unsigned long)g_fixed, (unsigned long)g_site];
 
@@ -250,14 +369,18 @@ static NSString *dx_build(void) {
         Method *cms = class_copyMethodList(meta, &cmn);
         [s appendFormat:@"class_methods=%u\n", cmn];
         for (unsigned int i = 0; i < cmn && i < 30; i++) {
-            [s appendFormat:@" cm[%u]=%s\n", i, sel_getName(method_getName(cms[i]))];
+            long off = (long)((uintptr_t)method_getImplementation(cms[i]) - g_base);
+            [s appendFormat:@" cm[%u]=%s off=0x%lx\n", i,
+                sel_getName(method_getName(cms[i])), (unsigned long)off];
         }
         if (cms != NULL) free(cms);
         unsigned int imn = 0;
         Method *ims = class_copyMethodList(cls, &imn);
         [s appendFormat:@"inst_methods=%u\n", imn];
         for (unsigned int i = 0; i < imn && i < 60; i++) {
-            [s appendFormat:@" im[%u]=%s\n", i, sel_getName(method_getName(ims[i]))];
+            long off = (long)((uintptr_t)method_getImplementation(ims[i]) - g_base);
+            [s appendFormat:@" im[%u]=%s off=0x%lx\n", i,
+                sel_getName(method_getName(ims[i])), (unsigned long)off];
         }
         if (ims != NULL) free(ims);
         unsigned int ivn = 0;
@@ -265,8 +388,8 @@ static NSString *dx_build(void) {
         [s appendFormat:@"ivars=%u\n", ivn];
         for (unsigned int i = 0; i < ivn && i < 40; i++) {
             const char *t = ivar_getTypeEncoding(ivs[i]);
-            [s appendFormat:@" iv[%u]=%s type=%s\n", i, ivar_getName(ivs[i]),
-                t != NULL ? t : "?"];
+            [s appendFormat:@" iv[%u]=%s type=%s off=%ld\n", i, ivar_getName(ivs[i]),
+                t != NULL ? t : "?", (long)ivar_getOffset(ivs[i])];
         }
         if (ivs != NULL) free(ivs);
         const char *probes[] = {"setupUI", "iconOnClick:", "viewDidLoad", "sharedInstance", "shared"};
@@ -301,15 +424,33 @@ static NSString *dx_build(void) {
     }
     [s appendFormat:@"has_E4C8719B=%d\n", NSClassFromString(@"_0xE4C8719B") != nil ? 1 : 0];
 
+    [s appendString:@"callsites:\n"];
+    int used[DX_RET_MAX];
+    memset(used, 0, sizeof(used));
+    for (int k = 0; k < 16; k++) {
+        int best = -1;
+        for (int i = 0; i < g_ret_n; i++) {
+            if (used[i]) continue;
+            if (best < 0 || g_ret_counts[i] > g_ret_counts[best]) best = i;
+        }
+        if (best < 0) break;
+        used[best] = 1;
+        long bl = (long)(g_ret_addrs[best] - g_base) - 4;
+        [s appendFormat:@" cs bl=0x%lx cnt=%d\n", (unsigned long)bl, g_ret_counts[best]];
+    }
+
     uint32_t ic = _dyld_image_count();
     [s appendFormat:@"images=%u\n", ic];
-    for (uint32_t i = 0; i < ic; i++) {
+    int img_shown = 0;
+    for (uint32_t i = 0; i < ic && img_shown < 12; i++) {
         const char *nm = _dyld_get_image_name(i);
         if (nm == NULL) continue;
-        if (strstr(nm, "aqaw") || strstr(nm, "ground") || strstr(nm, "work") ||
-            strstr(nm, "ellekit") || strstr(nm, "Substitute") || strstr(nm, "Troll") ||
-            strstr(nm, "Dopamine") || strstr(nm, "palera1n")) {
+        if (strstr(nm, "aqaw.dylib") || strstr(nm, "work 2.dylib") ||
+            strstr(nm, "work.dylib") || strstr(nm, "ellekit") ||
+            strstr(nm, "Substitute") || strstr(nm, "TrollStore") ||
+            strstr(nm, "Dopamine") || strstr(nm, "palera1n") || strstr(nm, "libhooker")) {
             [s appendFormat:@" img[%u]=%s\n", i, nm];
+            img_shown++;
         }
     }
     [s appendFormat:@"hits site=%d fixed=%d other=%d\n", g_hit_site, g_hit_fixed, g_hit_other];
@@ -347,7 +488,7 @@ static void dx_show_alert(void) {
         return;
     }
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"诊断信息"
-                                                               message:@"已自动写入剪贴板，点“复制全部”可再取一次。"
+                                                               message:@"已自动写入剪贴板。输入任意卡密并提交后，等 5 秒再粘贴回传。"
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"复制全部" style:UIAlertActionStyleDefault
                                           handler:^(UIAlertAction *action) {
@@ -367,8 +508,8 @@ static void dx_schedule_alert(void) {
 }
 
 static void dx_schedule_refresh(int step) {
-    if (step >= 4) return;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+    if (step >= 90) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         UIPasteboard *pb = [UIPasteboard generalPasteboard];
         BOOL ours = (pb != nil && pb.changeCount == g_pb_change);
@@ -503,10 +644,13 @@ static BOOL vx_hook_compare(uintptr_t base) {
     g_mprotect_errno = 0;
 
     void **slotp = (void **)slot;
-    g_orig_compare = (int (*)(const void *, const void *))*slotp;
+    g_orig_compare = (int (*)(const void *, const void *, uintptr_t))*slotp;
+    dx_slot_symbol(base, slot, g_orig_sym, sizeof(g_orig_sym));
     Dl_info oi;
     if (g_orig_compare != NULL && dladdr((void *)g_orig_compare, &oi) != 0) {
-        if (oi.dli_sname != NULL) strncpy(g_orig_sym, oi.dli_sname, sizeof(g_orig_sym) - 1);
+        if (g_orig_sym[0] == 0 && oi.dli_sname != NULL) {
+            strncpy(g_orig_sym, oi.dli_sname, sizeof(g_orig_sym) - 1);
+        }
         if (oi.dli_fname != NULL) strncpy(g_orig_image, oi.dli_fname, sizeof(g_orig_image) - 1);
     }
     *slotp = (void *)&vx_compare;
