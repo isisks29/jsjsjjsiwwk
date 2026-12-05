@@ -442,12 +442,12 @@ static void dx_vc_dump(NSMutableString *s, UIViewController *vc, int depth, int 
     NSString *title = vc.title;
     if (title.length > 40) title = [title substringToIndex:40];
     [s appendFormat:@" vc %@%@", pad, NSStringFromClass([vc class])];
-    if (title.length > 0) [s appendFormat:@" "%@"", title];
+    if (title.length > 0) [s appendFormat:@" title=%@", title];
     [s appendFormat:@" loaded=%d\n", vc.isViewLoaded ? 1 : 0];
     if (vc.presentedViewController != nil) {
         dx_vc_dump(s, vc.presentedViewController, depth + 1, budget);
     }
-    NSArray<UIViewController *> *kids = vc.children;
+    NSArray<UIViewController *> *kids = vc.childViewControllers;
     for (NSUInteger i = 0; i < kids.count; i++) {
         dx_vc_dump(s, kids[i], depth + 1, budget);
     }
