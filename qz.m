@@ -1,22 +1,13 @@
 
 
 
-// qz.m v45 —— kuni：把 NCGPanel 放进一个我们自己的高层窗口里显示出来
-//
-// v44 的收获：SSPanel / ZPPanel / RSPanel / SJPanel / SLPanel / PaoPanel / JHW_v9a
-// 这些 120x120 的窗口全都亮了 —— 它们就是各个"宏按钮"。
-// 但面板本体（NCGPanel，带 2 个 UISlider + 8 个 UIButton 的那个）没出现。
-//
-// 原因：v43 里它之所以出现，是因为我 [[NCGPanel alloc] initWithFrame:] 了一次；
-// v44 没再创建，自然就没有。而且它是被当作 subview 塞进主窗口的，
-// 一个本该独立成窗的界面被塞进游戏窗口，层级和布局都不对。
-//
-// v45：自己开一个高层 UIWindow，把 NCGPanel 放进去，并把它里面所有控件的
-//      类名 / 标题 / 当前值全打出来 —— 这样就能看到全部功能项。
-//
-// 编译：
-//   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -O0 -g0 -mios-version-min=13.0 \
-//     -framework Foundation -framework UIKit -fobjc-arc -o qz.dylib qz.m
+
+
+
+// ===== qz.m  v47  (2026-12-13) =====
+// 作用：kuni —— 构造真正的五页面板 TBPopup（TBManager.specs）并显示
+// 首行日志应为：QZ47 ctor
+// ===================================
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -61,6 +52,12 @@ static void QZDumpCtl(UIView *v, int d) {
     for (UIView *c in v.subviews) QZDumpCtl(c, d + 1);
 }
 
+// TBPopup 的 initWithFrame:specs: 是私有方法，头文件里没有，
+// ARC 需要知道签名，否则报 no known instance method
+@interface NSObject (QZTBPopupInit)
+- (instancetype)initWithFrame:(CGRect)frame specs:(id)specs;
+@end
+
 static void QZShowTBPopup(void) {
     @autoreleasepool {
         Class TBM = NSClassFromString(@"TBManager");
@@ -97,7 +94,7 @@ static void QZShowTBPopup(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ46 ctor");
+        QZAdd(@"QZ47 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
