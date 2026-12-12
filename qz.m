@@ -16,6 +16,9 @@
 #import <UIKit/UIKit.h>
 #import <sys/socket.h>
 #import <sys/syscall.h>
+#import <sys/uio.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
 #import <unistd.h>
 #import <dispatch/dispatch.h>
 #import <string.h>
@@ -89,6 +92,67 @@ static ssize_t z_sendto(int fd, const void *buf, size_t len, int flags, const st
     return (ssize_t)syscall(SYS_sendto, fd, buf, len, flags, a, al);
 }
 
+// 有些客户端收数据用的是 read() 而不是 recv()
+static ssize_t z_read(int fd, void *buf, size_t len) {
+    ssize_t n = (ssize_t)syscall(SYS_read, fd, buf, len);
+    if (n > 0) @autoreleasepool { QZLog2("READ", fd, buf, (size_t)n); }
+    return n;
+}
+
+// 再补三条可能路径：recvmsg / sendmsg / readv，外加 connect 记录（用来认出哪个 fd 是验证用的）
+static void QZLogIov(const char *dir, int fd, const struct iovec *iov, int cnt) {
+    for (int i = 0; i < cnt && i < 3; i++)
+        if (iov[i].iov_base && iov[i].iov_len)
+            @autoreleasepool { QZLog2(dir, fd, iov[i].iov_base, iov[i].iov_len); }
+}
+
+#ifdef SYS_recvmsg
+static ssize_t z_recvmsg(int fd, struct msghdr *msg, int flags) {
+    ssize_t n = (ssize_t)syscall(SYS_recvmsg, fd, msg, flags);
+    if (n > 0 && msg) @autoreleasepool { QZLogIov("RMSG", fd, msg->msg_iov, (int)msg->msg_iovlen); }
+    return n;
+}
+#else
+#define z_recvmsg NULL
+#endif
+
+#ifdef SYS_sendmsg
+static ssize_t z_sendmsg(int fd, const struct msghdr *msg, int flags) {
+    if (msg) @autoreleasepool { QZLogIov("SMSG", fd, msg->msg_iov, (int)msg->msg_iovlen); }
+    return (ssize_t)syscall(SYS_sendmsg, fd, msg, flags);
+}
+#else
+#define z_sendmsg NULL
+#endif
+
+#ifdef SYS_readv
+static ssize_t z_readv(int fd, const struct iovec *iov, int cnt) {
+    ssize_t n = (ssize_t)syscall(SYS_readv, fd, iov, cnt);
+    if (n > 0) @autoreleasepool { QZLogIov("RDV", fd, iov, cnt); }
+    return n;
+}
+#else
+#define z_readv NULL
+#endif
+
+// connect 记录：哪个 fd 连到了哪个地址端口
+static int z_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (addr) {
+        char host[64] = {0};
+        if (addr->sa_family == AF_INET) {
+            const struct sockaddr_in *a4 = (const struct sockaddr_in *)addr;
+            const unsigned char *b = (const unsigned char *)&a4->sin_addr;
+            snprintf(host, sizeof(host), "%u.%u.%u.%u:%u",
+                     b[0], b[1], b[2], b[3], ntohs(a4->sin_port));
+        } else if (addr->sa_family == AF_INET6) {
+            snprintf(host, sizeof(host), "[ipv6]:%u",
+                     ntohs(((const struct sockaddr_in6 *)addr)->sin6_port));
+        }
+        QZAdd(@"[CONNECT] fd=%d -> %s", fd, host);
+    }
+    return (int)syscall(SYS_connect, fd, addr, len);
+}
+
 #define QZ_INTERPOSE(repl, orig) \
     __attribute__((used)) static struct { const void *r; const void *o; } \
     _qz_ip_##orig __attribute__((section("__DATA,__interpose"))) = \
@@ -98,11 +162,22 @@ QZ_INTERPOSE(z_recv, recv)
 QZ_INTERPOSE(z_send, send)
 QZ_INTERPOSE(z_recvfrom, recvfrom)
 QZ_INTERPOSE(z_sendto, sendto)
+QZ_INTERPOSE(z_read, read)
+QZ_INTERPOSE(z_connect, connect)
+#ifdef SYS_recvmsg
+QZ_INTERPOSE(z_recvmsg, recvmsg)
+#endif
+#ifdef SYS_sendmsg
+QZ_INTERPOSE(z_sendmsg, sendmsg)
+#endif
+#ifdef SYS_readv
+QZ_INTERPOSE(z_readv, readv)
+#endif
 #endif
 
 static void QZDump(NSString *tag) {
     gBusy = YES;
-    NSMutableString *all = [NSMutableString stringWithFormat:@"QZ36 %@ packets=%d\n", tag, gCount];
+    NSMutableString *all = [NSMutableString stringWithFormat:@"QZ38 %@ packets=%d\n", tag, gCount];
     [all appendString:gLog ?: @"(empty)"];
     gBusy = NO;
     QZClip(all);
@@ -114,7 +189,7 @@ static void QZDump(NSString *tag) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ36 ctor %s", __DATE__);
+        QZAdd(@"QZ38 ctor %s", __DATE__);
         double marks[] = {40.0, 70.0, 100.0};
         for (int i = 0; i < 3; i++) {
             double t = marks[i];
