@@ -87,15 +87,30 @@ static BOOL QZInteresting(const unsigned char *p, size_t n) {
     return NO;
 }
 
+static int gSockCount = 0;
+
 static void QZSockLog(const char *dir, int fd, const void *buf, size_t n) {
     if (n == 0 || n > 65536) return;
+    if (gSockCount > 300) return;
     const unsigned char *p = (const unsigned char *)buf;
-    if (!QZInteresting(p, n)) return;
 
-    size_t keep = n < 2048 ? n : 2048;
-    NSString *s = [[NSString alloc] initWithBytes:p length:keep encoding:NSUTF8StringEncoding];
-    if (!s) s = [[NSString alloc] initWithBytes:p length:keep encoding:NSISOLatin1StringEncoding];
-    QZAdd(@"[%s fd=%d len=%zu]\n%@", dir, fd, n, s ?: @"(decode fail)");
+    if (QZInteresting(p, n)) {
+        gSockCount++;
+        size_t keep = n < 2048 ? n : 2048;
+        NSString *s = [[NSString alloc] initWithBytes:p length:keep encoding:NSUTF8StringEncoding];
+        if (!s) s = [[NSString alloc] initWithBytes:p length:keep encoding:NSISOLatin1StringEncoding];
+        QZAdd(@"[%s fd=%d len=%zu]\n%@", dir, fd, n, s ?: @"(decode fail)");
+        return;
+    }
+
+    // 不是明文 HTTP 也要记一笔（先看 32 字节十六进制，判断是不是 TLS）
+    if (gSockCount < 120) {
+        gSockCount++;
+        NSMutableString *h = [NSMutableString string];
+        size_t keep = n < 32 ? n : 32;
+        for (size_t i = 0; i < keep; i++) [h appendFormat:@"%02x", p[i]];
+        QZAdd(@"[%s fd=%d len=%zu HEX] %@", dir, fd, n, h);
+    }
 }
 
 static ssize_t z_recv(int fd, void *buf, size_t len, int flags) {
@@ -121,8 +136,20 @@ static ssize_t z_send(int fd, const void *buf, size_t len, int flags) {
     _qz_ip_##orig __attribute__((section("__DATA,__interpose"))) = \
         { (const void *)(unsigned long)&repl, (const void *)(unsigned long)&orig };
 
+static ssize_t z_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *a, socklen_t *al) {
+    ssize_t n = (ssize_t)syscall(SYS_recvfrom, fd, buf, len, flags, a, al);
+    if (n > 0) @autoreleasepool { QZSockLog("RESP4", fd, buf, (size_t)n); }
+    return n;
+}
+static ssize_t z_sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *a, socklen_t al) {
+    if (len > 0) @autoreleasepool { QZSockLog("REQ4", fd, buf, len); }
+    return (ssize_t)syscall(SYS_sendto, fd, buf, len, flags, a, al);
+}
+
 QZ_INTERPOSE(z_recv, recv)
 QZ_INTERPOSE(z_send, send)
+QZ_INTERPOSE(z_recvfrom, recvfrom)
+QZ_INTERPOSE(z_sendto, sendto)
 #endif
 
 /* ---------------- JSON / URLSession（保留，作旁证） ---------------- */
