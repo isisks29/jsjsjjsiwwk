@@ -1,26 +1,32 @@
-// qz.m v3 —— 注入用 dylib
+// qz.m v4
 //
-// 改动：
-//   1) 修 bug：找 qxt 的条件写成了 `!hit`（hit 初值 -1，永远不成立），所以明明 qxt 在第 7 个镜像却被判成 NOQXT
-//   2) 扫描范围改成整个镜像（__TEXT + __DATA + __LINKEDIT 连续段），不再只扫 __TEXT
-//   3) 结果一次性写好：15 秒后把「日志 + 全部字符串」合并成一段，一次粘贴就够
-//   4) 字符串过滤加严：必须含 CJK 汉字，或含 http / card / vip / key / token / auth / expire / device / api
+// v3 的教训：只扫 qxt 镜像拿到的是乱码 —— 说明中文文案根本不在镜像里，
+// 而是运行时解密到堆上的 NSString（以及 __cfstring 里的 UTF-16 常量）。
+//
+// v4：
+//   1) 扫【整个进程】：qxt 镜像 + 所有可读可写内存段（堆）
+//   2) 同时扫两种编码：
+//      - UTF-8 里的 CJK（E4..E9 开头三字节）
+//      - UTF-16LE 里的 CJK（高字节 0x4E..0x9F 成对出现，这是 CFString 常量的存法）
+//   3) 去重，一次性塞剪贴板
 //
 // 编译：
 //   xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O0 -g0 -mios-version-min=13.0 \
-//     -framework Foundation -framework UIKit -framework Security -fobjc-arc \
-//     -o qz.dylib qz.m
+//     -framework Foundation -framework UIKit -framework Security -fobjc-arc -o qz.dylib qz.m
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <Security/Security.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach/mach.h>
+#import <mach/vm_region.h>
 #import <dispatch/dispatch.h>
 #import <string.h>
-#import <stdlib.h>
 
 static NSMutableString *gLog = nil;
+static NSMutableSet *gSeen = nil;
+static NSMutableString *gStrings = nil;
 static NSString *gDocDir = nil;
 
 static void QZSetClip(NSString *s) {
@@ -28,11 +34,9 @@ static void QZSetClip(NSString *s) {
     if ([NSThread isMainThread]) {
         @try { [UIPasteboard generalPasteboard].string = s; } @catch (NSException *e) { }
     } else {
-        @try {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                @try { [UIPasteboard generalPasteboard].string = s; } @catch (NSException *e) { }
-            });
-        } @catch (NSException *e) { }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try { [UIPasteboard generalPasteboard].string = s; } @catch (NSException *e) { }
+        });
     }
 }
 
@@ -50,8 +54,6 @@ static NSString *QZDocPath(NSString *name) {
     return [gDocDir stringByAppendingPathComponent:name];
 }
 
-#pragma mark - 钥匙串
-
 static NSString *QZWipeKeychain(void) {
     NSMutableString *r = [NSMutableString string];
     NSArray *classes = @[
@@ -60,14 +62,13 @@ static NSString *QZWipeKeychain(void) {
         (__bridge id)kSecClassCertificate,
         (__bridge id)kSecClassKey,
     ];
-    for (NSNumber *n in @[@0, @1, @2, @3]) {
-        id cls = classes[n.intValue];
+    for (int i = 0; i < 4; i++) {
         NSMutableDictionary *q = [NSMutableDictionary dictionary];
-        q[(__bridge id)kSecClass] = cls;
+        q[(__bridge id)kSecClass] = classes[i];
         OSStatus a = SecItemDelete((__bridge CFDictionaryRef)q);
         q[(__bridge id)kSecAttrSynchronizable] = (__bridge id)kSecAttrSynchronizableAny;
         OSStatus b = SecItemDelete((__bridge CFDictionaryRef)q);
-        [r appendFormat:@"c%d=%d/%d ", n.intValue, (int)a, (int)b];
+        [r appendFormat:@"c%d=%d/%d ", i, (int)a, (int)b];
     }
     NSMutableDictionary *probe = [NSMutableDictionary dictionary];
     probe[(__bridge id)kSecClass] = (__bridge id)kSecClassGenericPassword;
@@ -81,63 +82,108 @@ static NSString *QZWipeKeychain(void) {
     return r;
 }
 
-#pragma mark - 字符串过滤
+#pragma mark - 过滤 / 收集
 
-static NSCharacterSet *gCJK = nil;
 static NSArray *gWords = nil;
+static NSUInteger gAppended = 0;
+static const NSUInteger kCap = 400 * 1024;
 
-static BOOL QZInteresting(NSString *s) {
-    if (!gCJK) {
-        NSMutableCharacterSet *m = [NSMutableCharacterSet new];
-        [m addCharactersInRange:NSMakeRange(0x3400, 0x4DBF - 0x3400 + 1)];
-        [m addCharactersInRange:NSMakeRange(0x4E00, 0x9FFF - 0x4E00 + 1)];
-        [m addCharactersInRange:NSMakeRange(0xF900, 0xFAFF - 0xF900 + 1)];
-        gCJK = m;
-    }
+static BOOL QZGood(NSString *s) {
+    if (s.length < 2 || s.length > 200) return NO;
     if (!gWords) {
-        gWords = @[@"http", @"card", @"Card", @"vip", @"VIP", @"key", @"Key", @"token",
+        gWords = @[@"http", @"card", @"Card", @"key", @"Key", @"vip", @"VIP", @"token",
                    @"Token", @"auth", @"Auth", @"expire", @"Expire", @"device", @"Device",
-                   @"api/", @"/api", @"sign", @"Sign", @"license", @"License"];
+                   @"api", @"sign", @"Sign", @"license", @"License", @"@", @"/", @":"];
     }
-    if ([s rangeOfCharacterFromSet:gCJK].location != NSNotFound) return YES;
-    for (NSString *w in gWords) {
-        if ([s rangeOfString:w].location != NSNotFound) return YES;
+    // 有汉字就直接要
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if ((c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF)) return YES;
+    }
+    for (NSString *w in gWords) if ([s containsString:w]) return YES;
+    return NO;
+}
+
+static void QZEmit(NSString *s) {
+    if (!s) return;
+    if (gAppended >= kCap) return;
+    if (!gSeen) gSeen = [NSMutableSet new];
+    if ([gSeen containsObject:s]) return;
+    if (!QZGood(s)) return;
+    [gSeen addObject:s];
+    if (!gStrings) gStrings = [NSMutableString new];
+    [gStrings appendString:s];
+    [gStrings appendString:@"\n"];
+    gAppended += s.length + 1;
+}
+
+#pragma mark - 两个扫描器
+
+static BOOL QZHasCJK8(const unsigned char *p, size_t n) {
+    for (size_t i = 0; i + 2 < n; i++) {
+        unsigned char a = p[i];
+        if (a >= 0xE4 && a <= 0xE9 && (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80)
+            return YES;
     }
     return NO;
 }
 
-#pragma mark - 扫描
-
-static void QZScanRange(const unsigned char *p, const unsigned char *end,
-                        NSMutableString *out, NSUInteger cap) {
-    NSUInteger appended = 0, cands = 0;
-    while (p < end && appended < cap && cands < 300000) {
+// UTF-8 可打印串
+static void QZScanUTF8(const unsigned char *base, size_t size) {
+    const unsigned char *p = base, *end = base + size;
+    while (p < end && gAppended < kCap) {
         unsigned char c = *p;
         if (c < 0x20 || c == 0x7f) { p++; continue; }
-        const unsigned char *start = p;
+        const unsigned char *s = p;
         while (p < end && *p >= 0x20 && *p != 0x7f) p++;
-        size_t len = (size_t)(p - start);
-        if (len < 4 || len > 160) continue;
-        cands++;
-        NSString *s = [[NSString alloc] initWithBytes:start length:len encoding:NSUTF8StringEncoding];
-        if (!s) continue;
-        if (!QZInteresting(s)) continue;
-        [out appendString:s];
-        [out appendString:@"\n"];
-        appended += len + 1;
+        size_t len = (size_t)(p - s);
+        if (len < 3 || len > 200) continue;
+        if (!QZHasCJK8(s, len)) continue;
+        NSString *str = [[NSString alloc] initWithBytes:s length:len encoding:NSUTF8StringEncoding];
+        QZEmit(str);
     }
 }
 
-static NSString *QZFindAndDump(void) {
-    uint32_t n = _dyld_image_count();
-    NSMutableString *out = [NSMutableString string];
-    int best = -1;
-    size_t bestSize = 0;
+// UTF-16LE（CFString 常量的存法）
+static void QZScanUTF16(const unsigned char *base, size_t size) {
+    const uint16_t *p = (const uint16_t *)((uintptr_t)base & ~1ULL);
+    size_t n = size / 2;
+    size_t i = 0;
+    while (i < n && gAppended < kCap) {
+        uint16_t c = p[i];
+        uint16_t hi = (c >> 8) & 0xFF;
+        BOOL cjk = (hi >= 0x4E && hi <= 0x9F);
+        if (!cjk) { i++; continue; }
+        size_t start = i, cnt = 0;
+        while (i < n) {
+            uint16_t d = p[i];
+            uint16_t h = (d >> 8) & 0xFF;
+            BOOL okcjk = (h >= 0x4E && h <= 0x9F);
+            BOOL okascii = (d >= 0x20 && d < 0x7F);
+            if (!okcjk && !okascii) break;
+            cnt++; i++;
+            if (cnt > 200) break;
+        }
+        if (cnt >= 2) {
+            NSString *str = [[NSString alloc] initWithCharacters:(const unichar *)(p + start) length:cnt];
+            QZEmit(str);
+        }
+    }
+}
 
-    // 找镜像：名字含 qxt，或退而求其次找 App 包内的 dylib（取最大的那个）
+static void QZScanBuffer(const unsigned char *base, size_t size) {
+    if (!base || size == 0 || size > (512ULL << 20)) return;
+    QZScanUTF8(base, size);
+    QZScanUTF16(base, size);
+}
+
+#pragma mark - 找 qxt 镜像
+
+static void QZScanQXT(void) {
+    uint32_t n = _dyld_image_count();
     for (uint32_t i = 0; i < n; i++) {
         const char *name = _dyld_get_image_name(i);
-        if (!name) continue;
+        if (!name || !strstr(name, "qxt")) continue;
         const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
         if (!h) continue;
         size_t total = 0;
@@ -150,24 +196,39 @@ static NSString *QZFindAndDump(void) {
             }
             lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
         }
-        BOOL isQxt = strstr(name, "qxt") != NULL;
-        BOOL inApp = strstr(name, ".app/") != NULL && strstr(name, ".dylib") != NULL;
-        if (isQxt) { best = (int)i; bestSize = total; break; }
-        if (inApp && total > bestSize) { best = (int)i; bestSize = total; }
+        QZLog(@"IMG[%u] %s base=%p size=%zu", i, name, h, total);
+        QZScanBuffer((const unsigned char *)h, total);
+        return;
     }
+    QZLog(@"qxt not found");
+}
 
-    if (best < 0) {
-        [out appendFormat:@"NOQXT images=%u\n", n];
-        for (uint32_t i = 0; i < n && i < 60; i++)
-            [out appendFormat:@"  %u %s\n", i, _dyld_get_image_name(i)];
-        return out;
+#pragma mark - 扫堆
+
+static void QZScanHeap(void) {
+    mach_port_t task = mach_task_self();
+    vm_address_t addr = 0;
+    int regions = 0;
+    unsigned long long scanned = 0;
+    while (gAppended < kCap) {
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = 0;
+        kern_return_t kr = vm_region_64(task, &addr, &size, VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &count, &object);
+        if (kr != KERN_SUCCESS || size == 0) break;
+        if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) &&
+            size <= (128ULL << 20)) {
+            QZScanBuffer((const unsigned char *)addr, (size_t)size);
+            scanned += size;
+            regions++;
+        }
+        addr += size;
+        if (regions > 600 || scanned > (1500ULL << 20)) break;
     }
-
-    const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header((uint32_t)best);
-    [out appendFormat:@"IMG[%d] %s\nbase=%p size=%zu\n---- STRINGS ----\n",
-                      best, _dyld_get_image_name((uint32_t)best), hdr, bestSize];
-    QZScanRange((const unsigned char *)hdr, (const unsigned char *)hdr + bestSize, out, 400 * 1024);
-    return out;
+    QZLog(@"heap regions=%d scanned=%lluMB hits=%lu",
+          regions, scanned >> 20, (unsigned long)gSeen.count);
 }
 
 #pragma mark - 入口
@@ -178,23 +239,24 @@ static void QZInit(void) {
         QZLog(@"QZ1 ctor pid=%d %s", (int)getpid(), __DATE__);
         QZLog(@"QZ2 keychain %@", QZWipeKeychain());
 
-        // 3 秒先给一份早期日志（万一后面出问题还有东西可看）
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            @autoreleasepool {
-                QZSetClip([gLog copy]);
-            }
+            @autoreleasepool { QZSetClip([gLog copy]); }
         });
 
-        // 15 秒做完整 dump，并把「日志 + 字符串」合并成一段一次性放进剪贴板
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             @autoreleasepool {
-                NSString *dump = QZFindAndDump();
-                QZLog(@"QZ3 dump bytes=%lu", (unsigned long)dump.length);
+                NSDate *t0 = [NSDate date];
+                QZScanQXT();
+                QZScanHeap();
+                QZLog(@"done %.1fs, %lu strings, %lu bytes",
+                      -[t0 timeIntervalSinceNow], (unsigned long)gSeen.count,
+                      (unsigned long)gAppended);
                 NSMutableString *all = [NSMutableString string];
                 [all appendString:gLog ?: @""];
-                [all appendString:dump];
+                [all appendString:@"---- STRINGS ----\n"];
+                [all appendString:gStrings ?: @""];
                 QZSetClip(all);
                 @try {
                     [all writeToFile:QZDocPath(@"qz_dump.txt") atomically:YES
