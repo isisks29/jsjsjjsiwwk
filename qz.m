@@ -1,12 +1,12 @@
-// qz.m v34 —— 一次跑完全部尝试（不用来回测）
+// qz.m v35 —— 全量抓包（为"重放成功响应"做准备）
 //
-// 一轮里依次做：
-//   t=3s   拍快照（所有可写段，含 __bss/__common 零填充段）
-//   t=12s  ① 把候选标志 qxt+0x1816f94 置 1
-//          ② 调用 UI 创建函数 qxt+0x9c92a4
-//          ③ 关掉卡密弹窗、把 _0x 视图强制显示（悬浮球涂红，方便你看见）
-//          ④ 导出视图树
-//   t=25s  再关一次弹窗、再强制显示、再导出树 + 差分（找标志位）
+// 前一轮的结论：qxt+0x9c92a4 不是一个能随便调用的函数——它和调用方共用同一个
+// 控制流平坦化状态机（函数体直接跳转到 0x9c7b0c 那个派发器），
+// 手里没带 x19~x26 那套寄存器状态，进去就是个空转。
+// 所以"直接调 UI 创建函数"这条路封死。
+//
+// 剩下唯一能走通的：让 App 自己的验证流程成功 —— 也就是把服务器的"成功响应"重放给它。
+// v35 只做一件事：把一次成功验证的完整报文抓下来（请求 + 响应，全 fd 无过滤）。
 //
 // 编译：
 //   xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O0 -g0 -mios-version-min=13.0 \
@@ -14,19 +14,16 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <objc/runtime.h>
-#import <mach-o/dyld.h>
-#import <mach-o/loader.h>
-#import <mach/mach.h>
+#import <sys/socket.h>
+#import <sys/syscall.h>
+#import <unistd.h>
 #import <dispatch/dispatch.h>
 #import <string.h>
-#import <stdlib.h>
-
-#define QZ_UI_CREATOR 0x9c92a4UL
-#define QZ_AUTH_FLAG  0x1816f94UL
+#import <stdio.h>
 
 static NSMutableString *gLog = nil;
 static BOOL gBusy = NO;
+static int gCount = 0;
 static NSString *gDocDir = nil;
 
 static void QZClip(NSString *s) {
@@ -42,161 +39,89 @@ static void QZAdd(NSString *fmt, ...) {
         NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
         va_end(ap);
         if (!gLog) gLog = [NSMutableString new];
-        if (gLog.length < 300000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
+        if (gLog.length < 250000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
     } @catch (NSException *e) { }
     gBusy = NO;
 }
 
-static uintptr_t QZBase(void) {
-    uint32_t n = _dyld_image_count();
-    for (uint32_t i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (nm && strstr(nm, "qxt")) return (uintptr_t)_dyld_get_image_header(i);
-    }
-    return 0;
+#ifdef SYS_recvfrom
+#define QZ_SOCK 1
+#endif
+
+#ifdef QZ_SOCK
+// 只看"像加密数据"的包：可打印字符占比低的，才算
+static BOOL QZEncrypted(const unsigned char *p, size_t n) {
+    if (n == 0) return NO;
+    size_t printable = 0, lim = n < 512 ? n : 512;
+    for (size_t i = 0; i < lim; i++)
+        if ((p[i] >= 0x20 && p[i] < 0x7f) || p[i] == 0x0a || p[i] == 0x0d || p[i] == 0x09) printable++;
+    return (printable * 100 / lim) < 40;      // 可打印 < 40% → 视为加密/二进制
 }
 
-#pragma mark - 快照（含零填充段）
-
-typedef struct { uintptr_t addr; size_t size; unsigned char *snap; } QZSeg;
-static QZSeg gSegs[12];
-static int gSegN = 0;
-
-static void QZSnap(void) {
-    uint32_t n = _dyld_image_count();
-    for (uint32_t i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (!nm || !strstr(nm, "qxt")) continue;
-        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
-        uintptr_t base = (uintptr_t)h;
-        const struct load_command *lc = (const struct load_command *)((const char *)h + sizeof(struct mach_header_64));
-        for (uint32_t k = 0; k < h->ncmds && gSegN < 12; k++) {
-            if (lc->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
-                // 关键：不再要求 filesize>0，零填充段也要
-                if ((sg->initprot & VM_PROT_WRITE) && sg->vmsize > 0 && sg->vmsize < (8u << 20)) {
-                    uintptr_t addr = base + (uintptr_t)sg->vmaddr;
-                    size_t sz = (size_t)sg->vmsize;
-                    unsigned char *buf = (unsigned char *)malloc(sz);
-                    if (buf) {
-                        memcpy(buf, (void *)addr, sz);
-                        gSegs[gSegN].addr = addr;
-                        gSegs[gSegN].size = sz;
-                        gSegs[gSegN].snap = buf;
-                        gSegN++;
-                        QZAdd(@"[SNAP] %s vm=0x%lx size=0x%zx", sg->segname,
-                              (unsigned long)sg->vmaddr, sz);
-                    }
-                }
-            }
-            lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
-        }
-        break;
-    }
+static void QZLog2(const char *dir, int fd, const void *buf, size_t n) {
+    if (n == 0 || n > 65536 || gCount > 100) return;
+    if (n < 8 || n > 600) return;                       // 只留可疑尺寸
+    const unsigned char *p = (const unsigned char *)buf;
+    if (!QZEncrypted(p, n)) return;                     // 游戏那堆明文 HTTP 全部丢掉
+    gCount++;
+    size_t keep = n < 128 ? n : 128;
+    NSMutableString *h = [NSMutableString string];
+    for (size_t i = 0; i < keep; i++) [h appendFormat:@"%02x", p[i]];
+    QZAdd(@"%s fd=%d len=%zu  %@", dir, fd, n, h);
 }
 
-static void QZDiff(void) {
-    uintptr_t base = QZBase();
-    int shown = 0;
-    for (int s = 0; s < gSegN && shown < 60; s++) {
-        unsigned char *cur = (unsigned char *)gSegs[s].addr;
-        unsigned char *old = gSegs[s].snap;
-        size_t n = gSegs[s].size;
-        for (size_t off = 0; off < n && shown < 60; off++) {
-            if (cur[off] == old[off]) continue;
-            if (old[off] == 0 && cur[off] == 1) {
-                QZAdd(@"[DIFF] qxt+0x%lx  byte 0 -> 1", (unsigned long)(gSegs[s].addr + off - base));
-                shown++;
-            }
-        }
-    }
-    if (!shown) QZAdd(@"[DIFF] 没有 0->1 的字节变化");
+static ssize_t z_recv(int fd, void *buf, size_t len, int flags) {
+    ssize_t n = (ssize_t)syscall(SYS_recvfrom, fd, buf, len, flags, 0, 0);
+    if (n > 0) @autoreleasepool { QZLog2("RESP", fd, buf, (size_t)n); }
+    return n;
+}
+static ssize_t z_send(int fd, const void *buf, size_t len, int flags) {
+    if (len > 0) @autoreleasepool { QZLog2("REQ", fd, buf, len); }
+    return (ssize_t)syscall(SYS_sendto, fd, buf, len, flags, 0, 0);
+}
+static ssize_t z_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *a, socklen_t *al) {
+    ssize_t n = (ssize_t)syscall(SYS_recvfrom, fd, buf, len, flags, a, al);
+    if (n > 0) @autoreleasepool { QZLog2("RESP4", fd, buf, (size_t)n); }
+    return n;
+}
+static ssize_t z_sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *a, socklen_t al) {
+    if (len > 0) @autoreleasepool { QZLog2("REQ4", fd, buf, len); }
+    return (ssize_t)syscall(SYS_sendto, fd, buf, len, flags, a, al);
 }
 
-#pragma mark - 视图
+#define QZ_INTERPOSE(repl, orig) \
+    __attribute__((used)) static struct { const void *r; const void *o; } \
+    _qz_ip_##orig __attribute__((section("__DATA,__interpose"))) = \
+        { (const void *)(unsigned long)&repl, (const void *)(unsigned long)&orig };
 
-static void QZWalk(UIView *v, int depth, NSMutableString *out, BOOL fix) {
-    if (!v || depth > 8) return;
-    const char *cn = class_getName([v class]);
-    BOOL cheat = (cn && strncmp(cn, "_0x", 3) == 0);
-    if (cheat || depth < 3) {
-        CGRect f = v.frame;
-        NSMutableString *pad = [NSMutableString string];
-        for (int i = 0; i < depth; i++) [pad appendString:@"  "];
-        [out appendFormat:@"%@%@ %.0fx%.0f@%.0f,%.0f hidden=%d alpha=%.2f\n",
-         pad, [NSString stringWithUTF8String:cn], f.size.width, f.size.height,
-         f.origin.x, f.origin.y, (int)v.hidden, v.alpha];
-    }
-    if (fix && cheat) {
-        v.hidden = NO;
-        v.alpha = 1.0;
-        v.userInteractionEnabled = YES;
-        // 涂成红色，确保你能看见、能点
-        v.backgroundColor = [UIColor redColor];
-        v.layer.borderWidth = 2;
-        v.layer.borderColor = [UIColor yellowColor].CGColor;
-    }
-    for (UIView *c in v.subviews) QZWalk(c, depth + 1, out, fix);
-}
+QZ_INTERPOSE(z_recv, recv)
+QZ_INTERPOSE(z_send, send)
+QZ_INTERPOSE(z_recvfrom, recvfrom)
+QZ_INTERPOSE(z_sendto, sendto)
+#endif
 
-static void QZDumpTreeFix(BOOL fix, NSString *tag) {
-    @autoreleasepool {
-        NSMutableString *out = [NSMutableString stringWithFormat:@"=== %@ ===\n", tag];
-        UIApplication *app = [UIApplication sharedApplication];
-        for (UIWindow *w in app.windows) {
-            UIViewController *vc = w.rootViewController;
-            if (vc.presentedViewController) {
-                [out appendFormat:@"[dismiss] %@\n", NSStringFromClass([vc.presentedViewController class])];
-                [vc dismissViewControllerAnimated:NO completion:nil];
-            }
-            [out appendFormat:@"[WIN %@ level=%.0f]\n", NSStringFromClass([w class]), w.windowLevel];
-            QZWalk(w, 1, out, fix);
-        }
-        QZAdd(@"%@", out);
-    }
-}
-
-#pragma mark - 主流程
-
-static void QZPhase1(void) {
-    @autoreleasepool {
-        uintptr_t base = QZBase();
-        QZAdd(@"--- phase1 ---");
-        if (!base) { QZAdd(@"qxt 未找到"); return; }
-
-        uint8_t *flag = (uint8_t *)(base + QZ_AUTH_FLAG);
-        uint8_t old = *flag;
-        *flag = 1;
-        QZAdd(@"[FLAG] qxt+0x%lx  %d -> %d", (unsigned long)QZ_AUTH_FLAG, (int)old, (int)*flag);
-
-        void (*fn)(void) = (void (*)(void))(base + QZ_UI_CREATOR);
-        QZAdd(@"[CALL] qxt+0x%lx = %p", (unsigned long)QZ_UI_CREATOR, fn);
-        ((void (*)(void))fn)();
-        QZAdd(@"[CALL] 返回");
-
-        QZDumpTreeFix(YES, @"phase1-after");
-        QZClip(gLog);
-    }
-}
-
-static void QZPhase2(void) {
-    @autoreleasepool {
-        QZAdd(@"--- phase2 ---");
-        QZDumpTreeFix(YES, @"phase2");
-        QZDiff();
-        QZClip(gLog);
-    }
+static void QZDump(NSString *tag) {
+    gBusy = YES;
+    NSMutableString *all = [NSMutableString stringWithFormat:@"QZ36 %@ packets=%d\n", tag, gCount];
+    [all appendString:gLog ?: @"(empty)"];
+    gBusy = NO;
+    QZClip(all);
+    if (!gDocDir) gDocDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    @try { [all writeToFile:[gDocDir stringByAppendingPathComponent:@"qz_v35.txt"]
+                 atomically:YES encoding:NSUTF8StringEncoding error:nil]; } @catch (NSException *e) { }
 }
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ34 ctor qxt=0x%lx", (unsigned long)QZBase());
-        QZSnap();
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ QZPhase1(); });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ QZPhase2(); });
+        QZAdd(@"QZ36 ctor %s", __DATE__);
+        double marks[] = {40.0, 70.0, 100.0};
+        for (int i = 0; i < 3; i++) {
+            double t = marks[i];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                @autoreleasepool { QZDump([NSString stringWithFormat:@"t=%.0fs", t]); }
+            });
+        }
     }
 }
