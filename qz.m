@@ -225,6 +225,65 @@ static void QZSwz(Class c, SEL sel, IMP imp, IMP *orig, BOOL cls) {
     method_setImplementation(m, imp);
 }
 
+#pragma mark - 可写段快照比对
+
+typedef struct { uintptr_t addr; size_t size; unsigned char *snap; } QZSeg;
+static QZSeg gSegs[8];
+static int gSegN = 0;
+
+static void QZSnap(void) {
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (!nm || !strstr(nm, "qxt")) continue;
+        const struct mach_header_64 *h = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        uintptr_t base = (uintptr_t)h;
+        const struct load_command *lc = (const struct load_command *)((const char *)h + sizeof(struct mach_header_64));
+        for (uint32_t k = 0; k < h->ncmds && gSegN < 8; k++) {
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *sg = (const struct segment_command_64 *)lc;
+                if ((sg->initprot & VM_PROT_WRITE) && sg->filesize > 0 && sg->vmsize < (8u << 20)) {
+                    uintptr_t addr = base + (uintptr_t)sg->vmaddr;
+                    size_t sz = (size_t)sg->vmsize;
+                    unsigned char *buf = malloc(sz);
+                    if (buf) {
+                        memcpy(buf, (void *)addr, sz);
+                        gSegs[gSegN].addr = addr;
+                        gSegs[gSegN].size = sz;
+                        gSegs[gSegN].snap = buf;
+                        gSegN++;
+                    }
+                }
+            }
+            lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+        }
+        break;
+    }
+    QZAdd(@"[SNAP] 段数=%d", gSegN);
+}
+
+static void QZDiff(void) {
+    uintptr_t base = QZBase();
+    int shown = 0;
+    for (int s = 0; s < gSegN && shown < 80; s++) {
+        unsigned char *cur = (unsigned char *)gSegs[s].addr;
+        unsigned char *old = gSegs[s].snap;
+        size_t n = gSegs[s].size;
+        for (size_t off = 0; off + 4 <= n && shown < 80; off += 4) {
+            uint32_t a = *(uint32_t *)(old + off);
+            uint32_t b = *(uint32_t *)(cur + off);
+            if (a == b) continue;
+            // 只看"标志型"变化：0->非0，或两边都是小整数
+            BOOL interesting = (a == 0 && b != 0 && b <= 0xFFFF) || (a <= 0xFF && b <= 0xFF);
+            if (!interesting) continue;
+            QZAdd(@"[DIFF] qxt+0x%lx  %08X -> %08X",
+                  (unsigned long)(gSegs[s].addr + off - base), a, b);
+            shown++;
+        }
+    }
+    if (!shown) QZAdd(@"[DIFF] 没找到标志型变化");
+}
+
 #pragma mark - 清弹窗 / 显示悬浮球
 
 static void QZFixView(UIView *v, int depth, NSMutableString *out) {
@@ -319,15 +378,16 @@ static void QZCallCreator(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ31 ctor qxt=0x%lx", (unsigned long)QZBase());
+        QZAdd(@"QZ32 ctor qxt=0x%lx", (unsigned long)QZBase());
+        QZSnap();
         QZInstallKC();
         Class AC = NSClassFromString(@"UIAlertController");
         QZSwz(AC, @selector(alertControllerWithTitle:message:preferredStyle:), (IMP)z_alert, &o_alert, YES);
         QZSwz([UIView class], @selector(addSubview:), (IMP)z_add, &o_add, NO);
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            @autoreleasepool { QZCallCreator(); }
+            @autoreleasepool { QZDiff(); QZClip(gLog); }
         });
 
         // 每 5 秒落一次，崩了也能保住前面的
