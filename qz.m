@@ -20,10 +20,18 @@
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
+
 #import <dispatch/dispatch.h>
 #import <string.h>
 #import <stdlib.h>
+
+// iOS SDK 的 mach/mach_vm.h 是 macOS 专用（直接 #error unsupported），
+// 所以这里手写声明，类型用定宽整数，符号本身在 libsystem_kernel 里。
+extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
+                                            uint64_t address,
+                                            uint64_t size,
+                                            uint64_t data,
+                                            uint64_t *outsize);
 
 #define QZ_SITE_OFF  0x7e9af4UL
 #define QZ_ORIG_WORD 0x1A89015Au   /* csel w26, w10, w9, eq —— 原始指令 */
@@ -61,11 +69,13 @@ static uintptr_t QZQXTBase(void) {
 
 static kern_return_t z_vm_read(vm_map_t task, vm_address_t addr, vm_size_t size,
                                vm_address_t data, vm_size_t *outsize) {
+    uint64_t out64 = 0;
     kern_return_t kr = mach_vm_read_overwrite((vm_map_t)task,
-                                              (mach_vm_address_t)addr,
-                                              (mach_vm_size_t)size,
-                                              (mach_vm_address_t)data,
-                                              (mach_vm_size_t *)outsize);
+                                              (uint64_t)addr,
+                                              (uint64_t)size,
+                                              (uint64_t)data,
+                                              &out64);
+    if (outsize) *outsize = (vm_size_t)out64;
     uintptr_t base = QZQXTBase();
     if (base && kr == KERN_SUCCESS) {
         uintptr_t site = base + QZ_SITE_OFF;
