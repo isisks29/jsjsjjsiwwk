@@ -240,7 +240,7 @@ static void QZDump(NSString *tag) {
 
 #pragma mark - 直接调用 UI 创建函数
 
-#define QZ_UI_CREATOR 0x9c84c8UL   /* 从成功那次的调用栈里拿到的 */
+#define QZ_UI_CREATOR 0x9c92a4UL   /* 真正的函数入口：调用栈里 0x9c84c8 是它的返回地址 */
 
 static void QZCallCreator(void) {
     uintptr_t base = QZBase();
@@ -251,8 +251,7 @@ static void QZCallCreator(void) {
     @catch (NSException *e) { QZAdd(@"[CALL] 异常 %@", e); }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        QZDumpTree(@"after-call");
-        QZClip(gLog);
+        QZClip(gLog);   /* 这里不再打视图树，只保证日志落剪贴板 */
     });
 }
 
