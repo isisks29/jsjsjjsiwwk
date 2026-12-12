@@ -1,0 +1,38 @@
+name: build-qz
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # macos-14 会路由到 arm64 配置，部分账号/仓库不支持，改用 Intel 的 macos-13
+    # 交叉编译 arm64 完全没问题（-target arm64-apple-ios12.0）
+    runs-on: macos-13
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain info
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Compile qz.dylib
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -target arm64-apple-ios12.0 \
+            -isysroot "$SDK" \
+            -dynamiclib -fobjc-arc -O2 \
+            -framework Foundation -framework UIKit -framework Security \
+            -o qz.dylib qz.m
+          ls -l qz.dylib
+          file qz.dylib
+
+      - name: Upload qz.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: qz-dylib
+          path: qz.dylib
+          if-no-files-found: error
