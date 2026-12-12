@@ -1,12 +1,13 @@
 
 
-
-
-
-
-// ===== qz.m  v47  (2026-12-13) =====
-// 作用：kuni —— 构造真正的五页面板 TBPopup（TBManager.specs）并显示
-// 首行日志应为：QZ47 ctor
+// ===== qz.m  v49  (2026-12-13) =====
+// 作用：kuni —— 一次跑完：
+//   1) 取 TBManager.specs
+//   2) 造 TBPopup（5 页面板）放进 2100 层窗口
+//   3) rebuildPage / applyTabSelection
+//   4) 自动依次点 5 个标签页，每页都把控件抓下来
+//   5) 尝试建立悬浮球（TBManager basket）
+// 首行日志应为：QZ49 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -16,91 +17,166 @@
 
 static NSMutableString *gLog = nil;
 static UIWindow *gPanelWin = nil;
+static NSMutableArray *gButtons = nil;
 
 static void QZAdd(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     if (!gLog) gLog = [NSMutableString new];
-    if (gLog.length < 80000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
+    if (gLog.length < 200000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
+}
+
+static void QZClip(void) {
     @try { [UIPasteboard generalPasteboard].string = gLog; } @catch (NSException *e) { }
 }
 
 static BOOL z_isFeatureEnabled(id self, SEL _cmd, NSString *key) {
-    QZAdd(@"[FEATURE] %@ -> YES", key);
+    if (gLog.length < 40000) QZAdd(@"[FEATURE] %@ -> YES", key);
     return YES;
 }
 
-// 把一个视图树里所有控件的名字/标题/值打出来
-static void QZDumpCtl(UIView *v, int d) {
-    if (!v || d > 6) return;
-    NSMutableString *pad = [NSMutableString string];
-    for (int i = 0; i < d; i++) [pad appendString:@"  "];
-    NSString *extra = @"";
-    if ([v isKindOfClass:[UIButton class]]) {
-        UIButton *b = (UIButton *)v;
-        extra = [NSString stringWithFormat:@"  title=%@", [b titleForState:UIControlStateNormal] ?: @"(nil)"];
-    } else if ([v isKindOfClass:[UISlider class]]) {
-        UISlider *s = (UISlider *)v;
-        extra = [NSString stringWithFormat:@"  value=%.2f min=%.2f max=%.2f", s.value, s.minimumValue, s.maximumValue];
-    } else if ([v isKindOfClass:[UILabel class]]) {
-        extra = [NSString stringWithFormat:@"  text=%@", ((UILabel *)v).text ?: @"(nil)"];
-    } else if ([v isKindOfClass:[UISwitch class]]) {
-        extra = [NSString stringWithFormat:@"  on=%d", (int)((UISwitch *)v).isOn];
-    }
-    QZAdd(@"%@%@%@", pad, NSStringFromClass([v class]), extra);
-    for (UIView *c in v.subviews) QZDumpCtl(c, d + 1);
-}
-
-// TBPopup 的 initWithFrame:specs: 是私有方法，头文件里没有，
-// ARC 需要知道签名，否则报 no known instance method
 @interface NSObject (QZTBPopupInit)
 - (instancetype)initWithFrame:(CGRect)frame specs:(id)specs;
 @end
 
-static void QZShowTBPopup(void) {
+// 递归抓控件
+static void QZDumpCtl(UIView *v, int d, NSMutableString *out) {
+    if (!v || d > 8) return;
+    NSMutableString *pad = [NSMutableString string];
+    for (int i = 0; i < d; i++) [pad appendString:@" "];
+    NSString *extra = @"";
+    if ([v isKindOfClass:[UIButton class]]) {
+        UIButton *b = (UIButton *)v;
+        extra = [NSString stringWithFormat:@"  [btn] %@", [b titleForState:UIControlStateNormal] ?: @"?"];
+        [gButtons addObject:b];
+    } else if ([v isKindOfClass:[UISwitch class]]) {
+        extra = [NSString stringWithFormat:@"  [sw] %d", (int)((UISwitch *)v).isOn];
+    } else if ([v isKindOfClass:[UISlider class]]) {
+        UISlider *s = (UISlider *)v;
+        extra = [NSString stringWithFormat:@"  [slider] %.2f (%.1f~%.1f)", s.value, s.minimumValue, s.maximumValue];
+    } else if ([v isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)v).text;
+        if (t.length) extra = [NSString stringWithFormat:@"  [txt] %@", t];
+    } else if ([v isKindOfClass:[UITextField class]]) {
+        extra = [NSString stringWithFormat:@"  [tf] %@", ((UITextField *)v).text ?: @""];
+    }
+    [out appendFormat:@"%@%@%@\n", pad, NSStringFromClass([v class]), extra];
+    for (UIView *c in v.subviews) QZDumpCtl(c, d + 1, out);
+}
+
+static void QZHarvest(NSString *tag) {
+    @autoreleasepool {
+        gButtons = [NSMutableArray array];
+        NSMutableString *out = [NSMutableString stringWithFormat:@"=== %@ ===", tag];
+        for (UIView *v in gPanelWin.subviews) QZDumpCtl(v, 0, out);
+        QZAdd(@"%@", out);
+    }
+}
+
+static void QZRun(void) {
     @autoreleasepool {
         Class TBM = NSClassFromString(@"TBManager");
         Class TBP = NSClassFromString(@"TBPopup");
-        QZAdd(@"=== TBManager=%@ TBPopup=%@ ===", TBM?@"y":@"n", TBP?@"y":@"n");
-        if (!TBM || !TBP) return;
+        QZAdd(@"=== TBManager=%@ TBPopup=%@ ===", TBM ? @"y" : @"n", TBP ? @"y" : @"n");
+        if (!TBM || !TBP) { QZClip(); return; }
 
-        id names = nil, keys = nil, hints = nil, specs = nil;
-        @try { names = [TBM performSelector:@selector(specs)]; } @catch (NSException *e) {}
-        QZAdd(@"specs=%@ count=%lu", NSStringFromClass([specs class]) ?: @"nil",
-              (unsigned long)[(NSArray *)names count]);
+        id specs = nil;
+        @try { specs = [TBM performSelector:@selector(specs)]; } @catch (NSException *e) { QZAdd(@"specs err %@", e); }
+        QZAdd(@"specs=%@ count=%lu", specs ? NSStringFromClass([specs class]) : @"nil",
+              (unsigned long)[(NSArray *)specs count]);
+        if ([specs isKindOfClass:[NSArray class]]) {
+            NSArray *a = (NSArray *)specs;
+            for (NSUInteger i = 0; i < a.count; i++)
+                QZAdd(@"  spec[%lu] %@ => %@", (unsigned long)i,
+                      NSStringFromClass([a[i] class]), [a[i] description]);
+        }
 
-        @try { id gn = [TBP performSelector:@selector(groupNames)]; QZAdd(@"groupNames=%@", gn); } @catch (NSException *e) { QZAdd(@"groupNames err"); }
-        @try { id gk = [TBP performSelector:@selector(groupKeys)]; QZAdd(@"groupKeys=%@", gk); } @catch (NSException *e) { QZAdd(@"groupKeys err"); }
+        @try { QZAdd(@"groupNames=%@", [TBP performSelector:@selector(groupNames)]); } @catch (NSException *e) {}
+        @try { QZAdd(@"groupKeys=%@", [TBP performSelector:@selector(groupKeys)]); } @catch (NSException *e) {}
 
         UIWindow *w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 1080, 810)];
         w.windowLevel = 2100;
         w.backgroundColor = [UIColor colorWithWhite:0.02 alpha:0.95];
         w.hidden = NO;
+        gPanelWin = w;
 
         id popup = nil;
-        @try {
-            popup = [[TBP alloc] initWithFrame:CGRectMake(40, 40, 1000, 730) specs:names];
-        } @catch (NSException *e) { QZAdd(@"TBPopup init 异常 %@", e); }
+        @try { popup = [[TBP alloc] initWithFrame:CGRectMake(20, 20, 1040, 740) specs:specs]; }
+        @catch (NSException *e) { QZAdd(@"init 异常 %@", e); }
         QZAdd(@"popup=%@", popup ? NSStringFromClass([popup class]) : @"nil");
-        if ([popup isKindOfClass:[UIView class]]) {
-            [w addSubview:(UIView *)popup];
-            QZAdd(@"--- TBPopup 控件 ---");
-            QZDumpCtl((UIView *)popup, 1);
+        if (![popup isKindOfClass:[UIView class]]) { QZClip(); return; }
+        [w addSubview:(UIView *)popup];
+
+        @try {
+            if ([popup respondsToSelector:@selector(rebuildPage)]) {
+                QZAdd(@"→ rebuildPage");
+                [(id)popup performSelector:@selector(rebuildPage)];
+            }
+            if ([popup respondsToSelector:@selector(applyTabSelection)]) {
+                QZAdd(@"→ applyTabSelection");
+                [(id)popup performSelector:@selector(applyTabSelection)];
+            }
+        } @catch (NSException *e) { QZAdd(@"rebuild 异常 %@", e); }
+
+        QZHarvest(@"page0 初始");
+
+        // 自动点每个标签页
+        NSArray *names = nil;
+        @try { names = [TBP performSelector:@selector(groupNames)]; } @catch (NSException *e) {}
+        NSUInteger tabs = [names isKindOfClass:[NSArray class]] ? [names count] : 5;
+
+        for (NSUInteger i = 1; i < tabs; i++) {
+            NSMutableArray *cands = [NSMutableArray array];
+            for (UIButton *b in gButtons) {
+                NSString *t = [b titleForState:UIControlStateNormal];
+                if (t.length && t.length < 12) [cands addObject:b];
+            }
+            if (i < cands.count) {
+                UIButton *b = cands[i];
+                QZAdd(@"→ 点标签 %lu: %@", (unsigned long)i, [b titleForState:UIControlStateNormal]);
+                @try { [b sendActionsForControlEvents:UIControlEventTouchUpInside]; }
+                @catch (NSException *e) { QZAdd(@"点按异常 %@", e); }
+                QZHarvest([NSString stringWithFormat:@"page%lu", (unsigned long)i]);
+            }
         }
+
+        // 试图把悬浮球也建出来
+        @try {
+            id mgr = [[TBM alloc] init];
+            QZAdd(@"TBManager 实例 %p", mgr);
+            if ([mgr respondsToSelector:@selector(bootstrap)]) {
+                QZAdd(@"→ TBManager bootstrap");
+                [(id)mgr performSelector:@selector(bootstrap)];
+            }
+            SEL bsel = NSSelectorFromString(@"basket");
+            if ([mgr respondsToSelector:bsel]) {
+                id basket = ((id (*)(id, SEL))objc_msgSend)(mgr, bsel);
+                QZAdd(@"basket=%@", basket ? NSStringFromClass([basket class]) : @"nil");
+                if ([basket isKindOfClass:[UIView class]]) {
+                    UIView *bv = (UIView *)basket;
+                    bv.hidden = NO;
+                    bv.alpha = 1.0;
+                    if (bv.superview == nil && gPanelWin) [gPanelWin addSubview:bv];
+                }
+            }
+        } @catch (NSException *e) { QZAdd(@"TBManager 异常 %@", e); }
+
+        QZHarvest(@"最后");
+        QZClip();
     }
 }
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ47 ctor");
+        QZAdd(@"QZ49 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
             if (m) { method_setImplementation(m, (IMP)z_isFeatureEnabled); QZAdd(@"AuthCore 已接管"); }
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ QZShowTBPopup(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ QZRun(); });
     }
 }
