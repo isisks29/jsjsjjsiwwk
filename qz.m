@@ -1,12 +1,11 @@
-
-// ===== qz.m  v50  (2026-12-13)  objc_msgSend-free =====
+// ===== qz.m  v51  (2026-12-13)  透明窗口 + 延迟抓取 =====
 // 作用：kuni —— 一次跑完：
 //   1) 取 TBManager.specs
 //   2) 造 TBPopup（5 页面板）放进 2100 层窗口
 //   3) rebuildPage / applyTabSelection
 //   4) 自动依次点 5 个标签页，每页都把控件抓下来
 //   5) 尝试建立悬浮球（TBManager basket）
-// 首行日志应为：QZ50 ctor | 本文件 0 处 objc_msgSend
+// 首行日志应为：QZ51 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -96,7 +95,7 @@ static void QZRun(void) {
 
         UIWindow *w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 1080, 810)];
         w.windowLevel = 2100;
-        w.backgroundColor = [UIColor colorWithWhite:0.02 alpha:0.95];
+        w.backgroundColor = [UIColor clearColor];   // 透明，不再盖黑
         w.hidden = NO;
         gPanelWin = w;
 
@@ -118,7 +117,10 @@ static void QZRun(void) {
             }
         } @catch (NSException *e) { QZAdd(@"rebuild 异常 %@", e); }
 
-        QZHarvest(@"page0 初始");
+        [w layoutIfNeeded];
+        [(UIView *)popup layoutIfNeeded];
+        QZAdd(@"popup 子视图数=%lu", (unsigned long)((UIView *)popup).subviews.count);
+        QZHarvest(@"init 后立即");
 
         // 自动点每个标签页
         NSArray *names = nil;
@@ -163,13 +165,25 @@ static void QZRun(void) {
 
         QZHarvest(@"最后");
         QZClip();
+
+        // 再等 1.5 秒，让 UIKit 完成布局/绘制后重新抓一次
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                [(UIView *)popup layoutIfNeeded];
+                QZAdd(@"延迟后 popup 子视图数=%lu",
+                      (unsigned long)((UIView *)popup).subviews.count);
+                QZHarvest(@"1.5s 后");
+                QZClip();
+            }
+        });
     }
 }
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ50 ctor (no objc_msgSend)");
+        QZAdd(@"QZ51 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
