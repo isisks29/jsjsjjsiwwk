@@ -1,14 +1,13 @@
-// qz.m v17 —— 只做死亡取证，不抓包、不拦截
+// qz.m v18 —— 只拦 exit / _exit，验证"静默退出"到底走不走 libc
 //
-// 已知：cracked2（打了 4 字节补丁的 qxt）无论是否注入 dylib，都会在"授权验证"
-// 弹窗前静默消失，且【不生成 ips】。静默 + 无 ips 只有两种可能：
-//   A. 进程自己调 exit()/_exit()  —— atexit 会执行
-//   B. 被 SIGKILL 干掉（内核/AMFI/看门狗）—— atexit 不会执行
-// v17 就干一件事：把 A 和 B 分开。
+// v17 结果：heartbeat=3 就没了，ATEXIT 没跑、信号处理器也没触发。
+// 这有两种解释：
+//   1) 被 SIGKILL 干掉（atexit 自然不跑）
+//   2) 调的是 _exit()  —— 注意：_exit 本身就不执行 atexit 处理器！
+// 所以 v18 直接拦 _exit / exit：拦到就说明是 2，并且把调用栈打出来。
 //
-//  · 注册 atexit：它跑到了就说明是 exit() 路径
-//  · 装 SIGSEGV/SIGABRT/SIGILL/SIGTRAP/SIGBUS/SIGTERM 处理器：走信号的就记信号号
-//  · 每 1 秒把心跳写进剪贴板：无论怎么死，都能看到死在第几秒
+// 拦到之后【不真的退出】，直接返回调用者——如果自毁逻辑就这么被跳过，
+// 打过的 4 字节补丁就能生效了。
 //
 // 编译：
 //   xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O0 -g0 -mios-version-min=13.0 \
@@ -16,61 +15,66 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <signal.h>
 #import <unistd.h>
 #import <stdlib.h>
 #import <dispatch/dispatch.h>
+#import <string.h>
 
-static volatile int gSig = 0;
+static NSMutableString *gLog = nil;
 static volatile int gBeat = 0;
-static char gNote[256];
 
 static void QZSetClip(NSString *s) {
     if (!s) return;
     @try { [UIPasteboard generalPasteboard].string = s; } @catch (NSException *e) { }
 }
 
-static void QZBeat(void) {
+static NSString *QZBT(void) {
+    NSArray *a = [NSThread callStackReturnAddresses];
     NSMutableString *s = [NSMutableString string];
-    [s appendFormat:@"QZ17 heartbeat=%d\n", gBeat];
-    if (gSig) [s appendFormat:@"SIGNAL=%d\n", gSig];
-    if (gNote[0]) [s appendFormat:@"NOTE=%s\n", gNote];
-    [s appendString:@"(如果这行之后没有 ATEXIT，说明是被 SIGKILL 杀的)\n"];
+    NSUInteger n = a.count < 18 ? a.count : 18;
+    for (NSUInteger i = 0; i < n; i++) {
+        unsigned long long v = [a[i] unsignedLongLongValue] & 0xFFFFFFFFFFULL;
+        [s appendFormat:@"%llx ", v];
+    }
+    return s;
+}
+
+static void QZAppend(NSString *line) {
+    if (!gLog) gLog = [NSMutableString new];
+    if (gLog.length < 100000) { [gLog appendString:line]; [gLog appendString:@"\n"]; }
+    NSMutableString *s = [NSMutableString stringWithFormat:@"QZ18 beat=%d\n", gBeat];
+    [s appendString:gLog];
     QZSetClip(s);
 }
 
-// atexit：只有走 exit()/_exit() 的正常退出才会执行
-static void QZAtExit(void) {
-    strncpy(gNote, "ATEXIT_RAN", sizeof(gNote) - 1);
-    QZBeat();
+#pragma mark - 被拦截的退出
+
+static void z_exit(int code) {
+    QZAppend([NSString stringWithFormat:@"[EXIT caught] code=%d\n  BT: %@", code, QZBT()]);
+    // 不退出，返回调用者
 }
 
-static void QZSigHandler(int sig, siginfo_t *si, void *ctx) {
-    gSig = sig;
-    // 信号处理器里不碰 ObjC，只记录，然后走 exit() 让 atexit 去写剪贴板
-    exit(0);
-}
+#define QZ_INTERPOSE(repl, orig) \
+    __attribute__((used)) static struct { const void *r; const void *o; } \
+    _qz_ip_##orig __attribute__((section("__DATA,__interpose"))) = \
+        { (const void *)(unsigned long)&repl, (const void *)(unsigned long)&orig };
+
+QZ_INTERPOSE(z_exit, _exit)
+QZ_INTERPOSE(z_exit, exit)
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        atexit(QZAtExit);
-
-        struct sigaction sa;
-        memset(&sa, 0, sizeof(sa));
-        sa.sa_sigaction = QZSigHandler;
-        sa.sa_flags = SA_SIGINFO;
-        int sigs[] = {SIGSEGV, SIGABRT, SIGILL, SIGTRAP, SIGBUS, SIGTERM, SIGFPE};
-        for (int i = 0; i < 7; i++) sigaction(sigs[i], &sa, NULL);
-
-        strncpy(gNote, "ctor_ok", sizeof(gNote) - 1);
-        QZBeat();
-
+        QZAppend(@"ctor ok");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             for (int i = 0; i < 120; i++) {
                 gBeat = i;
-                @autoreleasepool { QZBeat(); }
+                @autoreleasepool {
+                    NSMutableString *s = [NSMutableString stringWithFormat:@"QZ18 beat=%d\n", gBeat];
+                    [s appendString:gLog ?: @""];
+                    QZSetClip(s);
+                }
                 usleep(1000000);
             }
         });
