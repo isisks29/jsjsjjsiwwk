@@ -1,46 +1,31 @@
-// qz.m v21 —— 最后一张牌：骗过"读自己内存"的自校验
+// qz.m v23 —— 不碰卡密，直接摸清楚"面板"在哪
 //
-// 已知：改了 qxt 的 __TEXT 之后，进程在 3 秒被杀，用户态一切都拦不到。
-// 但 qxt 导入了这几个符号，很说明问题：
-//     _vm_read_overwrite   _vm_write   _mach_msg   _thread_get_state
-// 一个正常外挂不会去读自己的内存。**自校验大概率是通过 vm_read_overwrite
-// 把代码段读出来算哈希的** —— 而不是直接读指针（那样我们拦不到才奇怪）。
+// 目标变了：不求绕过校验，只求把功能面板弄出来。
+// 那第一步就是——搞清楚面板对象在什么时候、被谁创建、挂到哪。
 //
-// 那就有解了：在 vm_read_overwrite 返回给它的缓冲区里，把那 4 个字节
-// **改回原值**。壳算出来的哈希就等于"未修改的代码"，检查自然通过；
-// 而我们真正的补丁仍然留在内存里继续生效。
+// v23 只做观察（全是 ObjC 方法交换 + 视图遍历，不动代码页、不碰网络）：
+//   1. 记录每一次 addSubview:（谁加了谁、frame 多大）
+//   2. 记录 makeKeyAndVisible / presentViewController
+//   3. 15 秒、30 秒各把整个 keyWindow 的视图树打出来（含类名、frame、hidden）
 //
-// 这是纯数据操作：不碰代码页、不触发签名校验。
+// 有了这棵树，就能判断：
+//   · 面板已经存在但被 hidden —— 那我们直接把 hidden 设 NO
+//   · 面板根本没被创建 —— 那我们自己 alloc/init 一个挂上去
+//   · 面板存在但内容为空 —— 说明功能位图来自服务端，另想办法
 //
 // 编译：
 //   xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O0 -g0 -mios-version-min=13.0 \
-//     -framework Foundation -framework UIKit -framework Security -fobjc-arc -o qz.dylib qz.m
+//     -framework Foundation -framework UIKit -fobjc-arc -o qz.dylib qz.m
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <mach-o/dyld.h>
-#import <mach/mach.h>
-
+#import <objc/runtime.h>
 #import <dispatch/dispatch.h>
 #import <string.h>
-#import <stdlib.h>
-
-// iOS SDK 的 mach/mach_vm.h 是 macOS 专用（直接 #error unsupported），
-// 所以这里手写声明，类型用定宽整数，符号本身在 libsystem_kernel 里。
-extern kern_return_t mach_vm_read_overwrite(vm_map_t target_task,
-                                            uint64_t address,
-                                            uint64_t size,
-                                            uint64_t data,
-                                            uint64_t *outsize);
-
-#define QZ_SITE_OFF  0x7e9af4UL
-#define QZ_ORIG_WORD 0x1A89015Au   /* csel w26, w10, w9, eq —— 原始指令 */
-#define QZ_NEW_WORD  0x2A0A03FAu   /* mov  w26, w10       —— 我们的补丁 */
 
 static NSMutableString *gLog = nil;
-static int gHits = 0;
-static volatile int gBeat = 0;
-static BOOL gFound = NO;
+static BOOL gBusy = NO;
+static NSString *gDocDir = nil;
 
 static void QZClip(NSString *s) {
     if (!s) return;
@@ -48,77 +33,103 @@ static void QZClip(NSString *s) {
 }
 
 static void QZAdd(NSString *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    if (!gLog) gLog = [NSMutableString new];
-    if (gLog.length < 40000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
-    QZClip(gLog);
+    if (gBusy) return;
+    gBusy = YES;
+    @try {
+        va_list ap; va_start(ap, fmt);
+        NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+        va_end(ap);
+        if (!gLog) gLog = [NSMutableString new];
+        if (gLog.length < 150000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
+    } @catch (NSException *e) { }
+    gBusy = NO;
 }
 
-static uintptr_t QZQXTBase(void) {
-    uint32_t n = _dyld_image_count();
-    for (uint32_t i = 0; i < n; i++) {
-        const char *nm = _dyld_get_image_name(i);
-        if (nm && strstr(nm, "qxt")) return (uintptr_t)_dyld_get_image_header(i);
-    }
-    return 0;
+#pragma mark - 视图树
+
+static void QZWalk(UIView *v, int depth, NSMutableString *out) {
+    if (!v || depth > 8) return;
+    NSMutableString *pad = [NSMutableString string];
+    for (int i = 0; i < depth; i++) [pad appendString:@"  "];
+    CGRect f = v.frame;
+    [out appendFormat:@"%@%@ frame=%.0fx%.0f@%.0f,%.0f hidden=%d alpha=%.2f\n",
+     pad, NSStringFromClass([v class]), f.size.width, f.size.height, f.origin.x, f.origin.y,
+     (int)v.hidden, v.alpha];
+    for (UIView *s in v.subviews) QZWalk(s, depth + 1, out);
 }
 
-#pragma mark - 拦截 vm_read_overwrite
-
-static kern_return_t z_vm_read(vm_map_t task, vm_address_t addr, vm_size_t size,
-                               vm_address_t data, vm_size_t *outsize) {
-    uint64_t out64 = 0;
-    kern_return_t kr = mach_vm_read_overwrite((vm_map_t)task,
-                                              (uint64_t)addr,
-                                              (uint64_t)size,
-                                              (uint64_t)data,
-                                              &out64);
-    if (outsize) *outsize = (vm_size_t)out64;
-    uintptr_t base = QZQXTBase();
-    if (base && kr == KERN_SUCCESS) {
-        uintptr_t site = base + QZ_SITE_OFF;
-        if (addr <= site && site + 4 <= addr + size) {
-            uint32_t *p = (uint32_t *)(data + (site - addr));
-            uint32_t cur = *p;
-            gHits++;
-            if (cur == QZ_NEW_WORD) {
-                *p = QZ_ORIG_WORD;      /* 把补丁"还原"给它看 */
-                if (!gFound) { gFound = YES; QZAdd(@"!! HIT: 已把 4 字节还原成原指令 (第%d次)", gHits); }
-            } else {
-                if (gHits < 20) QZAdd(@"hit site cur=%08X", cur);
-            }
-        } else if (addr >= base && addr < base + 0x2000000 && size > 1024) {
-            if (gHits < 30) QZAdd(@"read qxt off=0x%lx len=%lu", (unsigned long)(addr - base), (unsigned long)size);
+static void QZDumpTree(NSString *tag) {
+    @autoreleasepool {
+        NSMutableString *out = [NSMutableString string];
+        UIApplication *app = [UIApplication sharedApplication];
+        NSArray *wins = app.windows;
+        [out appendFormat:@"=== %@ windows=%lu ===\n", tag, (unsigned long)wins.count];
+        for (UIWindow *w in wins) {
+            [out appendFormat:@"[WINDOW %@ level=%.0f hidden=%d]\n",
+             NSStringFromClass([w class]), w.windowLevel, (int)w.hidden];
+            QZWalk(w, 1, out);
         }
+        [out appendString:@"=== ROOT VC ===\n"];
+        UIWindow *k = app.keyWindow;
+        UIViewController *vc = k.rootViewController;
+        if (vc) [out appendFormat:@"%@  presented=%@\n",
+                 NSStringFromClass([vc class]),
+                 vc.presentedViewController ? NSStringFromClass([vc.presentedViewController class]) : @"nil"];
+        QZAdd(@"%@", out);
     }
-    return kr;
 }
 
-#define QZ_INTERPOSE(repl, orig) \
-    __attribute__((used)) static struct { const void *r; const void *o; } \
-    _qz_ip_##orig __attribute__((section("__DATA,__interpose"))) = \
-        { (const void *)(unsigned long)&repl, (const void *)(unsigned long)&orig };
+#pragma mark - hooks
 
-QZ_INTERPOSE(z_vm_read, vm_read_overwrite)
+static IMP o_addSubview, o_makeKey, o_present;
+
+static void z_addSubview(id self, SEL _cmd, UIView *v) {
+    @try {
+        CGRect f = v.frame;
+        QZAdd(@"[ADD] %@ -> %@  %.0fx%.0f@%.0f,%.0f",
+              NSStringFromClass([self class]), NSStringFromClass([v class]),
+              f.size.width, f.size.height, f.origin.x, f.origin.y);
+    } @catch (NSException *e) { }
+    ((void (*)(id, SEL, UIView *))o_addSubview)(self, _cmd, v);
+}
+
+static void z_makeKey(id self, SEL _cmd) {
+    QZAdd(@"[MAKEKEY] %@", NSStringFromClass([self class]));
+    ((void (*)(id, SEL))o_makeKey)(self, _cmd);
+}
+
+static void z_present(id self, SEL _cmd, UIViewController *vc, BOOL anim, id comp) {
+    QZAdd(@"[PRESENT] %@ -> %@", NSStringFromClass([self class]), NSStringFromClass([vc class]));
+    ((void (*)(id, SEL, UIViewController *, BOOL, id))o_present)(self, _cmd, vc, anim, comp);
+}
+
+static void QZSwz(Class c, SEL sel, IMP imp, IMP *orig, BOOL cls) {
+    if (!c) return;
+    Method m = cls ? class_getClassMethod(c, sel) : class_getInstanceMethod(c, sel);
+    if (!m) { QZAdd(@"[SWZ] miss %@ on %@", NSStringFromSelector(sel), NSStringFromClass(c)); return; }
+    *orig = method_getImplementation(m);
+    method_setImplementation(m, imp);
+}
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ21 ctor vm_read_overwrite hooked, qxt_base=0x%lx", (unsigned long)QZQXTBase());
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            for (int i = 0; i < 200; i++) {
-                gBeat = i;
+        QZAdd(@"QZ23 ctor %s", __DATE__);
+        QZSwz([UIView class], @selector(addSubview:), (IMP)z_addSubview, &o_addSubview, NO);
+        QZSwz([UIWindow class], @selector(makeKeyAndVisible), (IMP)z_makeKey, &o_makeKey, NO);
+        QZSwz([UIViewController class], @selector(presentViewController:animated:completion:),
+              (IMP)z_present, &o_present, NO);
+
+        double marks[] = {6.0, 12.0, 20.0, 35.0, 60.0};
+        for (int i = 0; i < 5; i++) {
+            double t = marks[i];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
                 @autoreleasepool {
-                    NSMutableString *s = [NSMutableString stringWithFormat:@"QZ21 beat=%d hits=%d found=%d\n",
-                                          gBeat, gHits, gFound];
-                    [s appendString:gLog ?: @""];
-                    QZClip(s);
+                    QZDumpTree([NSString stringWithFormat:@"t=%.0fs", t]);
+                    QZClip(gLog);
                 }
-                usleep(500000);
-            }
-        });
+            });
+        }
     }
 }
