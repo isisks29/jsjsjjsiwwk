@@ -1,11 +1,11 @@
-// ===== qz.m  v52  (2026-12-13)  dump TBPopup 的 ivar =====
+// ===== qz.m  v53  (2026-12-13)  ARC 修好的 ivar 转储 =====
 // 作用：kuni —— 一次跑完：
 //   1) 取 TBManager.specs
 //   2) 造 TBPopup（5 页面板）放进 2100 层窗口
 //   3) rebuildPage / applyTabSelection
 //   4) 自动依次点 5 个标签页，每页都把控件抓下来
 //   5) 尝试建立悬浮球（TBManager basket）
-// 首行日志应为：QZ52 ctor
+// 首行日志应为：QZ53 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -77,7 +77,8 @@ static void QZDumpIvars(id obj, const char *tag) {
         NSString *val = @"";
         @try {
             if (tp && tp[0] == '@') {
-                id v = *(id *)((char *)(__bridge void *)obj + off);
+                void *raw = *(void **)((char *)(__bridge void *)obj + off);
+                id v = (__bridge id)raw;
                 val = v ? [NSString stringWithFormat:@"= %@ (%@)", [v description], NSStringFromClass([v class])] : @"= nil";
             } else if (tp) {
                 val = [NSString stringWithFormat:@"= raw(%s)", tp];
@@ -179,7 +180,10 @@ static void QZRun(void) {
             }
             SEL bsel = NSSelectorFromString(@"basket");
             if ([mgr respondsToSelector:bsel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
                 id basket = [(id)mgr performSelector:bsel];
+#pragma clang diagnostic pop
                 QZAdd(@"basket=%@", basket ? NSStringFromClass([basket class]) : @"nil");
                 if ([basket isKindOfClass:[UIView class]]) {
                     UIView *bv = (UIView *)basket;
@@ -210,7 +214,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ52 ctor");
+        QZAdd(@"QZ53 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
