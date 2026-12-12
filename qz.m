@@ -62,12 +62,13 @@ static BOOL QZEncrypted(const unsigned char *p, size_t n) {
 }
 
 static void QZLog2(const char *dir, int fd, const void *buf, size_t n) {
-    if (n == 0 || n > 65536 || gCount > 100) return;
-    if (n < 8 || n > 600) return;                       // 只留可疑尺寸
+    if (n == 0 || n > 65536 || gCount > 220) return;
+    if (n > 600) return;
     const unsigned char *p = (const unsigned char *)buf;
-    if (!QZEncrypted(p, n)) return;                     // 游戏那堆明文 HTTP 全部丢掉
+    // 小包（<=64 字节）一律记：响应常常只有几字节
+    if (n > 64 && !QZEncrypted(p, n)) return;           // 大包里丢掉明文游戏 HTTP
     gCount++;
-    size_t keep = n < 128 ? n : 128;
+    size_t keep = n < 64 ? n : 64;
     NSMutableString *h = [NSMutableString string];
     for (size_t i = 0; i < keep; i++) [h appendFormat:@"%02x", p[i]];
     QZAdd(@"%s fd=%d len=%zu  %@", dir, fd, n, h);
@@ -177,7 +178,7 @@ QZ_INTERPOSE(z_readv, readv)
 
 static void QZDump(NSString *tag) {
     gBusy = YES;
-    NSMutableString *all = [NSMutableString stringWithFormat:@"QZ38 %@ packets=%d\n", tag, gCount];
+    NSMutableString *all = [NSMutableString stringWithFormat:@"QZ39 %@ packets=%d\n", tag, gCount];
     [all appendString:gLog ?: @"(empty)"];
     gBusy = NO;
     QZClip(all);
@@ -189,7 +190,7 @@ static void QZDump(NSString *tag) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ38 ctor %s", __DATE__);
+        QZAdd(@"QZ39 ctor %s", __DATE__);
         double marks[] = {40.0, 70.0, 100.0};
         for (int i = 0; i < 3; i++) {
             double t = marks[i];
