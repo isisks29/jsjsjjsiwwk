@@ -1,11 +1,11 @@
-// ===== qz.m  v51  (2026-12-13)  透明窗口 + 延迟抓取 =====
+// ===== qz.m  v52  (2026-12-13)  dump TBPopup 的 ivar =====
 // 作用：kuni —— 一次跑完：
 //   1) 取 TBManager.specs
 //   2) 造 TBPopup（5 页面板）放进 2100 层窗口
 //   3) rebuildPage / applyTabSelection
 //   4) 自动依次点 5 个标签页，每页都把控件抓下来
 //   5) 尝试建立悬浮球（TBManager basket）
-// 首行日志应为：QZ51 ctor
+// 首行日志应为：QZ52 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -63,6 +63,31 @@ static void QZDumpCtl(UIView *v, int d, NSMutableString *out) {
     for (UIView *c in v.subviews) QZDumpCtl(c, d + 1, out);
 }
 
+// 把对象的 ivar 全打出来（名字/类型/值）
+static void QZDumpIvars(id obj, const char *tag) {
+    if (!obj) return;
+    Class c = object_getClass(obj);
+    unsigned int n = 0;
+    Ivar *ivars = class_copyIvarList(c, &n);
+    QZAdd(@"--- ivars of %@ (%u) ---", NSStringFromClass(c), n);
+    for (unsigned int i = 0; i < n; i++) {
+        const char *nm = ivar_getName(ivars[i]);
+        const char *tp = ivar_getTypeEncoding(ivars[i]);
+        ptrdiff_t off = ivar_getOffset(ivars[i]);
+        NSString *val = @"";
+        @try {
+            if (tp && tp[0] == '@') {
+                id v = *(id *)((char *)(__bridge void *)obj + off);
+                val = v ? [NSString stringWithFormat:@"= %@ (%@)", [v description], NSStringFromClass([v class])] : @"= nil";
+            } else if (tp) {
+                val = [NSString stringWithFormat:@"= raw(%s)", tp];
+            }
+        } @catch (NSException *e) { val = @"= ?"; }
+        QZAdd(@"  %s : %s %@", nm ?: "?", tp ?: "?", val);
+    }
+    free(ivars);
+}
+
 static void QZHarvest(NSString *tag) {
     @autoreleasepool {
         gButtons = [NSMutableArray array];
@@ -105,6 +130,7 @@ static void QZRun(void) {
         QZAdd(@"popup=%@", popup ? NSStringFromClass([popup class]) : @"nil");
         if (![popup isKindOfClass:[UIView class]]) { QZClip(); return; }
         [w addSubview:(UIView *)popup];
+        QZDumpIvars(popup, "after init");
 
         @try {
             if ([popup respondsToSelector:@selector(rebuildPage)]) {
@@ -120,6 +146,7 @@ static void QZRun(void) {
         [w layoutIfNeeded];
         [(UIView *)popup layoutIfNeeded];
         QZAdd(@"popup 子视图数=%lu", (unsigned long)((UIView *)popup).subviews.count);
+        QZDumpIvars(popup, "after rebuild");
         QZHarvest(@"init 后立即");
 
         // 自动点每个标签页
@@ -183,7 +210,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ51 ctor");
+        QZAdd(@"QZ52 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
