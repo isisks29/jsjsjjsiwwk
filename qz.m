@@ -111,6 +111,59 @@ static void QZSwz(Class c, SEL sel, IMP imp, IMP *orig, BOOL cls) {
     method_setImplementation(m, imp);
 }
 
+#pragma mark - 主动触发成功回调
+
+static Class QZClassHaving(SEL sel) {
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return Nil;
+    Class *buf = (Class *)malloc(sizeof(Class) * n);
+    if (!buf) return Nil;
+    objc_getClassList(buf, n);
+    Class found = Nil;
+    for (int i = 0; i < n; i++) {
+        const char *nm = class_getName(buf[i]);
+        if (nm && strncmp(nm, "_0x", 3) == 0 && class_getInstanceMethod(buf[i], sel)) {
+            found = buf[i];
+            QZAdd(@"[FOUND] %s has %@", nm, NSStringFromSelector(sel));
+            break;
+        }
+    }
+    free(buf);
+    return found;
+}
+
+static void QZTrySuccess(void) {
+    SEL sel = NSSelectorFromString(@"v470d683f8c0e8f:endTime:");
+    Class cls = QZClassHaving(sel);
+    if (!cls) { QZAdd(@"[TRY] 没找到带 endTime: 的类"); return; }
+
+    id obj = nil;
+    @try { obj = [[cls alloc] init]; } @catch (NSException *e) { QZAdd(@"[TRY] alloc 失败 %@", e); }
+    if (!obj) { QZAdd(@"[TRY] obj=nil"); return; }
+    QZAdd(@"[TRY] 实例化 %s -> %p", class_getName(cls), obj);
+
+    @try {
+        NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+        if (sig) {
+            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+            [inv setTarget:obj];
+            [inv setSelector:sel];
+            NSString *k = @"QZTESTKEY";
+            NSString *e = @"2099-12-31";
+            [inv setArgument:&k atIndex:2];
+            [inv setArgument:&e atIndex:3];
+            [inv invoke];
+            QZAdd(@"[TRY] 调用成功返回");
+        }
+    } @catch (NSException *e) { QZAdd(@"[TRY] 调用抛异常 %@", e); }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        QZDumpTree(@"after-try-success");
+        QZClip(gLog);
+    });
+}
+
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
@@ -120,6 +173,10 @@ static void QZInit(void) {
         QZSwz([UIViewController class], @selector(presentViewController:animated:completion:),
               (IMP)z_present, &o_present, NO);
 
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool { QZTrySuccess(); }
+        });
         double marks[] = {6.0, 12.0, 20.0, 35.0, 60.0};
         for (int i = 0; i < 5; i++) {
             double t = marks[i];
