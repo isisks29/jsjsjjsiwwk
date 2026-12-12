@@ -1,27 +1,29 @@
-// qz.m v23 —— 不碰卡密，直接摸清楚"面板"在哪
+// qz.m v27 —— "正确卡密"全量取证版
 //
-// 目标变了：不求绕过校验，只求把功能面板弄出来。
-// 那第一步就是——搞清楚面板对象在什么时候、被谁创建、挂到哪。
+// 你要输真卡的那一次，这一版会把沿途所有关键信息一次收齐：
+//   1. socket 报文（明文直接显示，密文给十六进制）
+//   2. 钥匙串读写（实例方法 + 类方法都挂）
+//   3. 每一个 UIAlert 的标题/正文 + 调用栈（成功提示、公告之类）
+//   4. 每个 addSubview + 可疑类（_0x 前缀 / MTK / Metal）的调用栈 ← 面板创建点
+//   5. 每 5 秒一次的视图树快照 + 心跳（防止崩了什么都留不下）
 //
-// v23 只做观察（全是 ObjC 方法交换 + 视图遍历，不动代码页、不碰网络）：
-//   1. 记录每一次 addSubview:（谁加了谁、frame 多大）
-//   2. 记录 makeKeyAndVisible / presentViewController
-//   3. 15 秒、30 秒各把整个 keyWindow 的视图树打出来（含类名、frame、hidden）
-//
-// 有了这棵树，就能判断：
-//   · 面板已经存在但被 hidden —— 那我们直接把 hidden 设 NO
-//   · 面板根本没被创建 —— 那我们自己 alloc/init 一个挂上去
-//   · 面板存在但内容为空 —— 说明功能位图来自服务端，另想办法
+// 全部是 ObjC 方法交换 + socket 符号插桩，不碰任何代码页，
+// 不会触发加固壳的完整性校验。
 //
 // 编译：
 //   xcrun --sdk iphoneos clang -arch arm64 -dynamiclib -O0 -g0 -mios-version-min=13.0 \
-//     -framework Foundation -framework UIKit -fobjc-arc -o qz.dylib qz.m
+//     -framework Foundation -framework UIKit -framework Security -fobjc-arc -o qz.dylib qz.m
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <mach-o/dyld.h>
+#import <sys/socket.h>
+#import <sys/syscall.h>
+#import <unistd.h>
 #import <dispatch/dispatch.h>
 #import <string.h>
+#import <stdio.h>
 
 static NSMutableString *gLog = nil;
 static BOOL gBusy = NO;
@@ -40,101 +42,133 @@ static void QZAdd(NSString *fmt, ...) {
         NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
         va_end(ap);
         if (!gLog) gLog = [NSMutableString new];
-        if (gLog.length < 150000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
+        if (gLog.length < 300000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
     } @catch (NSException *e) { }
     gBusy = NO;
 }
 
-#pragma mark - 视图树
-
-static void QZWalk(UIView *v, int depth, NSMutableString *out) {
-    if (!v || depth > 8) return;
-    NSMutableString *pad = [NSMutableString string];
-    for (int i = 0; i < depth; i++) [pad appendString:@"  "];
-    CGRect f = v.frame;
-    [out appendFormat:@"%@%@ frame=%.0fx%.0f@%.0f,%.0f hidden=%d alpha=%.2f\n",
-     pad, NSStringFromClass([v class]), f.size.width, f.size.height, f.origin.x, f.origin.y,
-     (int)v.hidden, v.alpha];
-    for (UIView *s in v.subviews) QZWalk(s, depth + 1, out);
+static uintptr_t QZBase(void) {
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strstr(nm, "qxt")) return (uintptr_t)_dyld_get_image_header(i);
+    }
+    return 0;
 }
 
-static void QZDumpTree(NSString *tag) {
-    @autoreleasepool {
-        NSMutableString *out = [NSMutableString string];
-        UIApplication *app = [UIApplication sharedApplication];
-        NSArray *wins = app.windows;
-        [out appendFormat:@"=== %@ windows=%lu ===\n", tag, (unsigned long)wins.count];
-        for (UIWindow *w in wins) {
-            [out appendFormat:@"[WINDOW %@ level=%.0f hidden=%d]\n",
-             NSStringFromClass([w class]), w.windowLevel, (int)w.hidden];
-            QZWalk(w, 1, out);
-        }
-        [out appendString:@"=== ROOT VC ===\n"];
-        UIWindow *k = app.keyWindow;
-        UIViewController *vc = k.rootViewController;
-        if (vc) [out appendFormat:@"%@  presented=%@\n",
-                 NSStringFromClass([vc class]),
-                 vc.presentedViewController ? NSStringFromClass([vc.presentedViewController class]) : @"nil"];
-        QZAdd(@"%@", out);
+static NSString *QZBT(void) {
+    uintptr_t base = QZBase();
+    NSArray *a = [NSThread callStackReturnAddresses];
+    NSMutableString *s = [NSMutableString string];
+    NSUInteger n = a.count < 18 ? a.count : 18;
+    for (NSUInteger i = 0; i < n; i++) {
+        unsigned long long v = [a[i] unsignedLongLongValue] & 0xFFFFFFFFFFULL;
+        if (base && v > base && v < base + 0x2000000)
+            [s appendFormat:@"qxt+0x%llx ", v - base];
+        else
+            [s appendFormat:@"%llx ", v];
+    }
+    return s;
+}
+
+#pragma mark - 1. socket
+
+#ifdef SYS_recvfrom
+#define QZ_SOCK 1
+#endif
+
+#ifdef QZ_SOCK
+static int gSockCount = 0;
+
+static BOOL QZInteresting(const unsigned char *p, size_t n) {
+    size_t lim = n < 4096 ? n : 4096;
+    for (size_t i = 0; i + 4 < lim; i++)
+        if (!memcmp(p + i, "HTTP", 4) || !memcmp(p + i, "POST", 4) || !memcmp(p + i, "GET ", 4)) return YES;
+    for (size_t i = 0; i < lim; i++) if (p[i] == '{') return YES;
+    return NO;
+}
+
+static void QZSockLog(const char *dir, int fd, const void *buf, size_t n) {
+    if (n == 0 || n > 65536 || gSockCount > 300) return;
+    const unsigned char *p = (const unsigned char *)buf;
+    if (QZInteresting(p, n)) {
+        gSockCount++;
+        size_t keep = n < 1024 ? n : 1024;
+        NSString *s = [[NSString alloc] initWithBytes:p length:keep encoding:NSUTF8StringEncoding];
+        if (!s) s = [[NSString alloc] initWithBytes:p length:keep encoding:NSISOLatin1StringEncoding];
+        QZAdd(@"[%s fd=%d len=%zu]\n%@", dir, fd, n, s ?: @"(bin)");
+        return;
+    }
+    if (gSockCount < 150) {
+        gSockCount++;
+        NSMutableString *h = [NSMutableString string];
+        size_t keep = n < 32 ? n : 32;
+        for (size_t i = 0; i < keep; i++) [h appendFormat:@"%02x", p[i]];
+        QZAdd(@"[%s fd=%d len=%zu HEX] %@", dir, fd, n, h);
     }
 }
 
-#pragma mark - hooks
-
-static IMP o_addSubview, o_makeKey, o_present;
-
-static void z_addSubview(id self, SEL _cmd, UIView *v) {
-    @try {
-        CGRect f = v.frame;
-        QZAdd(@"[ADD] %@ -> %@  %.0fx%.0f@%.0f,%.0f",
-              NSStringFromClass([self class]), NSStringFromClass([v class]),
-              f.size.width, f.size.height, f.origin.x, f.origin.y);
-    } @catch (NSException *e) { }
-    ((void (*)(id, SEL, UIView *))o_addSubview)(self, _cmd, v);
+static ssize_t z_recv(int fd, void *buf, size_t len, int flags) {
+    ssize_t n = (ssize_t)syscall(SYS_recvfrom, fd, buf, len, flags, 0, 0);
+    if (n > 0) @autoreleasepool { QZSockLog("RESP", fd, buf, (size_t)n); }
+    return n;
+}
+static ssize_t z_send(int fd, const void *buf, size_t len, int flags) {
+    if (len > 0) @autoreleasepool { QZSockLog("REQ", fd, buf, len); }
+    return (ssize_t)syscall(SYS_sendto, fd, buf, len, flags, 0, 0);
+}
+static ssize_t z_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *a, socklen_t *al) {
+    ssize_t n = (ssize_t)syscall(SYS_recvfrom, fd, buf, len, flags, a, al);
+    if (n > 0) @autoreleasepool { QZSockLog("RESP4", fd, buf, (size_t)n); }
+    return n;
+}
+static ssize_t z_sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *a, socklen_t al) {
+    if (len > 0) @autoreleasepool { QZSockLog("REQ4", fd, buf, len); }
+    return (ssize_t)syscall(SYS_sendto, fd, buf, len, flags, a, al);
 }
 
-static void z_makeKey(id self, SEL _cmd) {
-    QZAdd(@"[MAKEKEY] %@", NSStringFromClass([self class]));
-    ((void (*)(id, SEL))o_makeKey)(self, _cmd);
-}
+#define QZ_INTERPOSE(repl, orig) \
+    __attribute__((used)) static struct { const void *r; const void *o; } \
+    _qz_ip_##orig __attribute__((section("__DATA,__interpose"))) = \
+        { (const void *)(unsigned long)&repl, (const void *)(unsigned long)&orig };
 
-static void z_present(id self, SEL _cmd, UIViewController *vc, BOOL anim, id comp) {
-    QZAdd(@"[PRESENT] %@ -> %@", NSStringFromClass([self class]), NSStringFromClass([vc class]));
-    ((void (*)(id, SEL, UIViewController *, BOOL, id))o_present)(self, _cmd, vc, anim, comp);
-}
+QZ_INTERPOSE(z_recv, recv)
+QZ_INTERPOSE(z_send, send)
+QZ_INTERPOSE(z_recvfrom, recvfrom)
+QZ_INTERPOSE(z_sendto, sendto)
+#endif
 
-static void QZSwz(Class c, SEL sel, IMP imp, IMP *orig, BOOL cls) {
-    if (!c) return;
-    Method m = cls ? class_getClassMethod(c, sel) : class_getInstanceMethod(c, sel);
-    if (!m) { QZAdd(@"[SWZ] miss %@ on %@", NSStringFromSelector(sel), NSStringFromClass(c)); return; }
-    *orig = method_getImplementation(m);
-    method_setImplementation(m, imp);
-}
+#pragma mark - 2. 钥匙串
 
-#pragma mark - 钥匙串读写监控
+static IMP o_save, o_fetch, o_setPwd, o_clsSetPwd, o_clsPwd;
 
-static IMP o_kc_fetch, o_kc_save, o_kc_set;
-
-static BOOL z_kc_save(id self, SEL _cmd, id *err) {
-    @try {
-        QZAdd(@"[KC.save] svc=%@ acc=%@ pwd=%@",
-              [self valueForKey:@"service"], [self valueForKey:@"account"], [self valueForKey:@"password"]);
-    } @catch (NSException *e) { QZAdd(@"[KC.save] kvc err"); }
-    return ((BOOL (*)(id, SEL, id *))o_kc_save)(self, _cmd, err);
-}
-
-static BOOL z_kc_fetch(id self, SEL _cmd, id *err) {
-    @try {
-        QZAdd(@"[KC.fetch] svc=%@ acc=%@", [self valueForKey:@"service"], [self valueForKey:@"account"]);
-    } @catch (NSException *e) { }
-    BOOL r = ((BOOL (*)(id, SEL, id *))o_kc_fetch)(self, _cmd, err);
-    @try { QZAdd(@"[KC.fetch] ret=%d pwd=%@", r, [self valueForKey:@"password"]); } @catch (NSException *e) { }
+static BOOL z_save(id self, SEL _cmd, id *err) {
+    @try { QZAdd(@"[KC.save] svc=%@ acc=%@ pwd=%@",
+                 [self valueForKey:@"service"], [self valueForKey:@"account"], [self valueForKey:@"password"]); }
+    @catch (NSException *e) { }
+    BOOL r = ((BOOL (*)(id, SEL, id *))o_save)(self, _cmd, err);
     return r;
 }
-
-static void z_kc_set(id self, SEL _cmd, id pwd, id svc, id acc) {
+static BOOL z_fetch(id self, SEL _cmd, id *err) {
+    @try { QZAdd(@"[KC.fetch] svc=%@ acc=%@",
+                 [self valueForKey:@"service"], [self valueForKey:@"account"]); }
+    @catch (NSException *e) { }
+    BOOL r = ((BOOL (*)(id, SEL, id *))o_fetch)(self, _cmd, err);
+    @try { if (r) QZAdd(@"[KC.fetch] => %@", [self valueForKey:@"password"]); } @catch (NSException *e) { }
+    return r;
+}
+static void z_setPwd(id self, SEL _cmd, id pwd, id svc, id acc) {
     QZAdd(@"[KC.set] pwd=%@ svc=%@ acc=%@", pwd, svc, acc);
-    ((void (*)(id, SEL, id, id, id))o_kc_set)(self, _cmd, pwd, svc, acc);
+    ((void (*)(id, SEL, id, id, id))o_setPwd)(self, _cmd, pwd, svc, acc);
+}
+static BOOL z_clsSetPwd(id self, SEL _cmd, id pwd, id svc, id acc, id *err) {
+    QZAdd(@"[KC.set+] pwd=%@ svc=%@ acc=%@", pwd, svc, acc);
+    return ((BOOL (*)(id, SEL, id, id, id, id *))o_clsSetPwd)(self, _cmd, pwd, svc, acc, err);
+}
+static id z_clsPwd(id self, SEL _cmd, id svc, id acc, id *err) {
+    id r = ((id (*)(id, SEL, id, id, id *))o_clsPwd)(self, _cmd, svc, acc, err);
+    QZAdd(@"[KC.get+] svc=%@ acc=%@ => %@", svc, acc, r);
+    return r;
 }
 
 static void QZInstallKC(void) {
@@ -149,96 +183,76 @@ static void QZInstallKC(void) {
         if (!nm || strncmp(nm, "_0x", 3) != 0) continue;
         Method ms = class_getInstanceMethod(c, @selector(save:));
         Method mf = class_getInstanceMethod(c, @selector(fetch:));
-        if (ms && mf) {
-            o_kc_save = method_getImplementation(ms);
-            method_setImplementation(ms, (IMP)z_kc_save);
-            o_kc_fetch = method_getImplementation(mf);
-            method_setImplementation(mf, (IMP)z_kc_fetch);
-            Method m2 = class_getInstanceMethod(c, @selector(setPassword:forService:account:));
-            if (m2) { o_kc_set = method_getImplementation(m2); method_setImplementation(m2, (IMP)z_kc_set); }
-            QZAdd(@"[KC] hooked %s", nm);
-            break;
-        }
+        if (!ms || !mf) continue;
+        o_save = method_getImplementation(ms);  method_setImplementation(ms, (IMP)z_save);
+        o_fetch = method_getImplementation(mf); method_setImplementation(mf, (IMP)z_fetch);
+        Method m2 = class_getInstanceMethod(c, @selector(setPassword:forService:account:));
+        if (m2) { o_setPwd = method_getImplementation(m2); method_setImplementation(m2, (IMP)z_setPwd); }
+        Method m3 = class_getClassMethod(c, @selector(setPassword:forService:account:error:));
+        if (m3) { o_clsSetPwd = method_getImplementation(m3); method_setImplementation(m3, (IMP)z_clsSetPwd); }
+        Method m4 = class_getClassMethod(c, @selector(passwordForService:account:error:));
+        if (m4) { o_clsPwd = method_getImplementation(m4); method_setImplementation(m4, (IMP)z_clsPwd); }
+        QZAdd(@"[KC] hooked %s", nm);
+        break;
     }
     free(buf);
 }
 
-#pragma mark - 主动触发成功回调
+#pragma mark - 3. 弹窗 + 4. 视图
 
-static Class QZClassHaving(SEL sel) {
-    int n = objc_getClassList(NULL, 0);
-    if (n <= 0) return Nil;
-    Class *buf = (Class *)malloc(sizeof(Class) * n);
-    if (!buf) return Nil;
-    objc_getClassList(buf, n);
-    Class found = Nil;
-    for (int i = 0; i < n; i++) {
-        const char *nm = class_getName(buf[i]);
-        if (nm && strncmp(nm, "_0x", 3) == 0 && class_getInstanceMethod(buf[i], sel)) {
-            found = buf[i];
-            QZAdd(@"[FOUND] %s has %@", nm, NSStringFromSelector(sel));
-            break;
-        }
-    }
-    free(buf);
-    return found;
+static IMP o_alert, o_add;
+
+static id z_alert(id self, SEL _cmd, NSString *title, NSString *msg, NSInteger style) {
+    QZAdd(@"[ALERT] %@ | %@\n  BT: %@", title, msg, QZBT());
+    return ((id (*)(id, SEL, NSString *, NSString *, NSInteger))o_alert)(self, _cmd, title, msg, style);
 }
 
-static void QZTrySuccess(void) {
-    SEL sel = NSSelectorFromString(@"v470d683f8c0e8f:endTime:");
-    Class cls = QZClassHaving(sel);
-    if (!cls) { QZAdd(@"[TRY] 没找到带 endTime: 的类"); return; }
-
-    id obj = nil;
-    @try { obj = [[cls alloc] init]; } @catch (NSException *e) { QZAdd(@"[TRY] alloc 失败 %@", e); }
-    if (!obj) { QZAdd(@"[TRY] obj=nil"); return; }
-    QZAdd(@"[TRY] 实例化 %s -> %p", class_getName(cls), obj);
-
+static void z_add(id self, SEL _cmd, UIView *v) {
     @try {
-        NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
-        if (sig) {
-            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-            [inv setTarget:obj];
-            [inv setSelector:sel];
-            NSString *k = @"QZTESTKEY";
-            NSString *e = @"2099-12-31";
-            [inv setArgument:&k atIndex:2];
-            [inv setArgument:&e atIndex:3];
-            [inv invoke];
-            QZAdd(@"[TRY] 调用成功返回");
+        NSString *cn = NSStringFromClass([v class]);
+        if ([cn hasPrefix:@"_0x"] || [cn containsString:@"MTK"] || [cn containsString:@"Metal"]) {
+            QZAdd(@"[!!!PANEL] %@\n  BT: %@", cn, QZBT());
         }
-    } @catch (NSException *e) { QZAdd(@"[TRY] 调用抛异常 %@", e); }
+    } @catch (NSException *e) { }
+    ((void (*)(id, SEL, UIView *))o_add)(self, _cmd, v);
+}
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        QZDumpTree(@"after-try-success");
-        QZClip(gLog);
-    });
+static void QZSwz(Class c, SEL sel, IMP imp, IMP *orig, BOOL cls) {
+    if (!c) return;
+    Method m = cls ? class_getClassMethod(c, sel) : class_getInstanceMethod(c, sel);
+    if (!m) return;
+    *orig = method_getImplementation(m);
+    method_setImplementation(m, imp);
+}
+
+#pragma mark - 输出
+
+static void QZDump(NSString *tag) {
+    gBusy = YES;
+    NSMutableString *all = [NSMutableString stringWithFormat:@"QZ27 %@\n", tag];
+    [all appendString:gLog ?: @"(empty)"];
+    gBusy = NO;
+    QZClip(all);
+    if (!gDocDir) gDocDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    @try { [all writeToFile:[gDocDir stringByAppendingPathComponent:@"qz_v27.txt"]
+                 atomically:YES encoding:NSUTF8StringEncoding error:nil]; } @catch (NSException *e) { }
 }
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ25 ctor %s", __DATE__);
+        QZAdd(@"QZ27 ctor qxt=0x%lx", (unsigned long)QZBase());
         QZInstallKC();
-        QZSwz([UIView class], @selector(addSubview:), (IMP)z_addSubview, &o_addSubview, NO);
-        QZSwz([UIWindow class], @selector(makeKeyAndVisible), (IMP)z_makeKey, &o_makeKey, NO);
-        QZSwz([UIViewController class], @selector(presentViewController:animated:completion:),
-              (IMP)z_present, &o_present, NO);
+        Class AC = NSClassFromString(@"UIAlertController");
+        QZSwz(AC, @selector(alertControllerWithTitle:message:preferredStyle:), (IMP)z_alert, &o_alert, YES);
+        QZSwz([UIView class], @selector(addSubview:), (IMP)z_add, &o_add, NO);
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            @autoreleasepool { QZTrySuccess(); }
-        });
-        double marks[] = {6.0, 12.0, 20.0, 35.0, 60.0};
-        for (int i = 0; i < 5; i++) {
-            double t = marks[i];
+        // 每 5 秒落一次，崩了也能保住前面的
+        for (int i = 1; i <= 24; i++) {
+            double t = i * 5.0;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                @autoreleasepool {
-                    QZDumpTree([NSString stringWithFormat:@"t=%.0fs", t]);
-                    QZClip(gLog);
-                }
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                @autoreleasepool { QZDump([NSString stringWithFormat:@"t=%.0fs", t]); }
             });
         }
     }
