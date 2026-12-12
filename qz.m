@@ -319,7 +319,7 @@ static void QZCallCreator(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ30 ctor qxt=0x%lx", (unsigned long)QZBase());
+        QZAdd(@"QZ31 ctor qxt=0x%lx", (unsigned long)QZBase());
         QZInstallKC();
         Class AC = NSClassFromString(@"UIAlertController");
         QZSwz(AC, @selector(alertControllerWithTitle:message:preferredStyle:), (IMP)z_alert, &o_alert, YES);
@@ -334,9 +334,10 @@ static void QZInit(void) {
         for (int i = 1; i <= 24; i++) {
             double t = i * 5.0;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)),
-                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                           dispatch_get_main_queue(), ^{
                 @autoreleasepool {
-                    QZForceUI();
+                    QZForceUI();      /* UIKit 必须在主线程 */
+                    QZDumpTree([NSString stringWithFormat:@"tree t=%.0fs", t]);
                     QZDump([NSString stringWithFormat:@"t=%.0fs", t]);
                 }
             });
