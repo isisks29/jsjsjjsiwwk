@@ -225,6 +225,66 @@ static void QZSwz(Class c, SEL sel, IMP imp, IMP *orig, BOOL cls) {
     method_setImplementation(m, imp);
 }
 
+#pragma mark - 清弹窗 / 显示悬浮球
+
+static void QZFixView(UIView *v, int depth, NSMutableString *out) {
+    if (!v || depth > 9) return;
+    const char *cn = class_getName([v class]);
+    if (cn && strncmp(cn, "_0x", 3) == 0) {
+        BOOL changed = NO;
+        if (v.hidden) { v.hidden = NO; changed = YES; }
+        if (v.alpha < 1.0) { v.alpha = 1.0; changed = YES; }
+        v.userInteractionEnabled = YES;
+        if (changed) [out appendFormat:@"  fixed %s alpha=1 hidden=0\n", cn];
+    }
+    for (UIView *c in v.subviews) QZFixView(c, depth + 1, out);
+}
+
+static void QZForceUI(void) {
+    @autoreleasepool {
+        NSMutableString *msg = [NSMutableString string];
+        UIApplication *app = [UIApplication sharedApplication];
+        // 关掉卡密弹窗
+        for (UIWindow *w in app.windows) {
+            UIViewController *vc = w.rootViewController;
+            if (vc.presentedViewController) {
+                [msg appendFormat:@"  dismiss %@\n",
+                 NSStringFromClass([vc.presentedViewController class])];
+                [vc dismissViewControllerAnimated:NO completion:nil];
+            }
+        }
+        // 把 _0x 视图（悬浮球/覆盖层）显示出来
+        for (UIWindow *w in app.windows) QZFixView(w, 1, msg);
+        if (msg.length) QZAdd(@"[FIX]\n%@", msg);
+    }
+}
+
+#pragma mark - 视图树
+
+static void QZWalk(UIView *v, int depth, NSMutableString *out) {
+    if (!v || depth > 7) return;
+    NSMutableString *pad = [NSMutableString string];
+    for (int i = 0; i < depth; i++) [pad appendString:@"  "];
+    CGRect f = v.frame;
+    [out appendFormat:@"%@%@ %.0fx%.0f@%.0f,%.0f hidden=%d alpha=%.2f tag=%ld\n",
+     pad, NSStringFromClass([v class]), f.size.width, f.size.height,
+     f.origin.x, f.origin.y, (int)v.hidden, v.alpha, (long)v.tag];
+    for (UIView *c in v.subviews) QZWalk(c, depth + 1, out);
+}
+
+static void QZDumpTree(NSString *tag) {
+    @autoreleasepool {
+        NSMutableString *out = [NSMutableString stringWithFormat:@"=== %@ ===\n", tag];
+        UIApplication *app = [UIApplication sharedApplication];
+        for (UIWindow *w in app.windows) {
+            [out appendFormat:@"[WIN %@ level=%.0f hidden=%d]\n",
+             NSStringFromClass([w class]), w.windowLevel, (int)w.hidden];
+            QZWalk(w, 1, out);
+        }
+        QZAdd(@"%@", out);
+    }
+}
+
 #pragma mark - 输出
 
 static void QZDump(NSString *tag) {
@@ -251,14 +311,15 @@ static void QZCallCreator(void) {
     @catch (NSException *e) { QZAdd(@"[CALL] 异常 %@", e); }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        QZClip(gLog);   /* 这里不再打视图树，只保证日志落剪贴板 */
+        QZDumpTree(@"after-call");
+        QZClip(gLog);
     });
 }
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ28 ctor qxt=0x%lx", (unsigned long)QZBase());
+        QZAdd(@"QZ30 ctor qxt=0x%lx", (unsigned long)QZBase());
         QZInstallKC();
         Class AC = NSClassFromString(@"UIAlertController");
         QZSwz(AC, @selector(alertControllerWithTitle:message:preferredStyle:), (IMP)z_alert, &o_alert, YES);
@@ -274,7 +335,10 @@ static void QZInit(void) {
             double t = i * 5.0;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)),
                            dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                @autoreleasepool { QZDump([NSString stringWithFormat:@"t=%.0fs", t]); }
+                @autoreleasepool {
+                    QZForceUI();
+                    QZDump([NSString stringWithFormat:@"t=%.0fs", t]);
+                }
             });
         }
     }
