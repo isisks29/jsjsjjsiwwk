@@ -238,14 +238,37 @@ static void QZDump(NSString *tag) {
                  atomically:YES encoding:NSUTF8StringEncoding error:nil]; } @catch (NSException *e) { }
 }
 
+#pragma mark - 直接调用 UI 创建函数
+
+#define QZ_UI_CREATOR 0x9c84c8UL   /* 从成功那次的调用栈里拿到的 */
+
+static void QZCallCreator(void) {
+    uintptr_t base = QZBase();
+    if (!base) { QZAdd(@"[CALL] qxt 没找到"); return; }
+    void (*fn)(void) = (void (*)(void))(base + QZ_UI_CREATOR);
+    QZAdd(@"[CALL] 准备调用 qxt+0x%lx = %p", (unsigned long)QZ_UI_CREATOR, fn);
+    @try { fn(); QZAdd(@"[CALL] 返回了"); }
+    @catch (NSException *e) { QZAdd(@"[CALL] 异常 %@", e); }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        QZDumpTree(@"after-call");
+        QZClip(gLog);
+    });
+}
+
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ27 ctor qxt=0x%lx", (unsigned long)QZBase());
+        QZAdd(@"QZ28 ctor qxt=0x%lx", (unsigned long)QZBase());
         QZInstallKC();
         Class AC = NSClassFromString(@"UIAlertController");
         QZSwz(AC, @selector(alertControllerWithTitle:message:preferredStyle:), (IMP)z_alert, &o_alert, YES);
         QZSwz([UIView class], @selector(addSubview:), (IMP)z_add, &o_add, NO);
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @autoreleasepool { QZCallCreator(); }
+        });
 
         // 每 5 秒落一次，崩了也能保住前面的
         for (int i = 1; i <= 24; i++) {
