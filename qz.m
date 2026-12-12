@@ -1,13 +1,12 @@
 
-
-// ===== qz.m  v49  (2026-12-13) =====
+// ===== qz.m  v50  (2026-12-13)  objc_msgSend-free =====
 // 作用：kuni —— 一次跑完：
 //   1) 取 TBManager.specs
 //   2) 造 TBPopup（5 页面板）放进 2100 层窗口
 //   3) rebuildPage / applyTabSelection
 //   4) 自动依次点 5 个标签页，每页都把控件抓下来
 //   5) 尝试建立悬浮球（TBManager basket）
-// 首行日志应为：QZ49 ctor
+// 首行日志应为：QZ50 ctor | 本文件 0 处 objc_msgSend
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -151,7 +150,7 @@ static void QZRun(void) {
             }
             SEL bsel = NSSelectorFromString(@"basket");
             if ([mgr respondsToSelector:bsel]) {
-                id basket = ((id (*)(id, SEL))objc_msgSend)(mgr, bsel);
+                id basket = [(id)mgr performSelector:bsel];
                 QZAdd(@"basket=%@", basket ? NSStringFromClass([basket class]) : @"nil");
                 if ([basket isKindOfClass:[UIView class]]) {
                     UIView *bv = (UIView *)basket;
@@ -170,7 +169,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ49 ctor");
+        QZAdd(@"QZ50 ctor (no objc_msgSend)");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
