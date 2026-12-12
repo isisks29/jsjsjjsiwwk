@@ -111,6 +111,58 @@ static void QZSwz(Class c, SEL sel, IMP imp, IMP *orig, BOOL cls) {
     method_setImplementation(m, imp);
 }
 
+#pragma mark - 钥匙串读写监控
+
+static IMP o_kc_fetch, o_kc_save, o_kc_set;
+
+static BOOL z_kc_save(id self, SEL _cmd, id *err) {
+    @try {
+        QZAdd(@"[KC.save] svc=%@ acc=%@ pwd=%@",
+              [self valueForKey:@"service"], [self valueForKey:@"account"], [self valueForKey:@"password"]);
+    } @catch (NSException *e) { QZAdd(@"[KC.save] kvc err"); }
+    return ((BOOL (*)(id, SEL, id *))o_kc_save)(self, _cmd, err);
+}
+
+static BOOL z_kc_fetch(id self, SEL _cmd, id *err) {
+    @try {
+        QZAdd(@"[KC.fetch] svc=%@ acc=%@", [self valueForKey:@"service"], [self valueForKey:@"account"]);
+    } @catch (NSException *e) { }
+    BOOL r = ((BOOL (*)(id, SEL, id *))o_kc_fetch)(self, _cmd, err);
+    @try { QZAdd(@"[KC.fetch] ret=%d pwd=%@", r, [self valueForKey:@"password"]); } @catch (NSException *e) { }
+    return r;
+}
+
+static void z_kc_set(id self, SEL _cmd, id pwd, id svc, id acc) {
+    QZAdd(@"[KC.set] pwd=%@ svc=%@ acc=%@", pwd, svc, acc);
+    ((void (*)(id, SEL, id, id, id))o_kc_set)(self, _cmd, pwd, svc, acc);
+}
+
+static void QZInstallKC(void) {
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *buf = (Class *)malloc(sizeof(Class) * n);
+    if (!buf) return;
+    objc_getClassList(buf, n);
+    for (int i = 0; i < n; i++) {
+        Class c = buf[i];
+        const char *nm = class_getName(c);
+        if (!nm || strncmp(nm, "_0x", 3) != 0) continue;
+        Method ms = class_getInstanceMethod(c, @selector(save:));
+        Method mf = class_getInstanceMethod(c, @selector(fetch:));
+        if (ms && mf) {
+            o_kc_save = method_getImplementation(ms);
+            method_setImplementation(ms, (IMP)z_kc_save);
+            o_kc_fetch = method_getImplementation(mf);
+            method_setImplementation(mf, (IMP)z_kc_fetch);
+            Method m2 = class_getInstanceMethod(c, @selector(setPassword:forService:account:));
+            if (m2) { o_kc_set = method_getImplementation(m2); method_setImplementation(m2, (IMP)z_kc_set); }
+            QZAdd(@"[KC] hooked %s", nm);
+            break;
+        }
+    }
+    free(buf);
+}
+
 #pragma mark - 主动触发成功回调
 
 static Class QZClassHaving(SEL sel) {
@@ -167,7 +219,8 @@ static void QZTrySuccess(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ23 ctor %s", __DATE__);
+        QZAdd(@"QZ25 ctor %s", __DATE__);
+        QZInstallKC();
         QZSwz([UIView class], @selector(addSubview:), (IMP)z_addSubview, &o_addSubview, NO);
         QZSwz([UIWindow class], @selector(makeKeyAndVisible), (IMP)z_makeKey, &o_makeKey, NO);
         QZSwz([UIViewController class], @selector(presentViewController:animated:completion:),
