@@ -1,19 +1,15 @@
-
-
-
-// qz.m v44 —— kuni：别再自己造面板了，它本来就有
+// qz.m v45 —— kuni：把 NCGPanel 放进一个我们自己的高层窗口里显示出来
 //
-// v43 的教训：我 malloc 出来的那个 NCGPanel 是多余的 ——
-// 它自己早就在 TREE 里有一整个 WIN NCGPanel（2 个 UILabel + 2 个 UISlider + 8 个 UIButton），
-// 另外还有 SSPanel / ZPPanel / RSPanel / SJPanel / SLPanel / PaoPanel / JHBasketWindow 一堆窗口。
-// 也就是说：功能面板全是现成的，只是没显示 / 没被挂出来。
+// v44 的收获：SSPanel / ZPPanel / RSPanel / SJPanel / SLPanel / PaoPanel / JHW_v9a
+// 这些 120x120 的窗口全都亮了 —— 它们就是各个"宏按钮"。
+// 但面板本体（NCGPanel，带 2 个 UISlider + 8 个 UIButton 的那个）没出现。
 //
-// v44 干三件事：
-//   1. 把窗口里所有窗口的 类名/frame/hidden/alpha/level 全打出来（看清谁是干什么的）
-//   2. 凡是外挂自己的窗口（名字不认识的那种）→ 全部 hidden=NO alpha=1
-//   3. 找出悬浮球（TBFab）→ 强制显示 + 涂红 + 置顶
+// 原因：v43 里它之所以出现，是因为我 [[NCGPanel alloc] initWithFrame:] 了一次；
+// v44 没再创建，自然就没有。而且它是被当作 subview 塞进主窗口的，
+// 一个本该独立成窗的界面被塞进游戏窗口，层级和布局都不对。
 //
-// 全部 ObjC，不动代码页。
+// v45：自己开一个高层 UIWindow，把 NCGPanel 放进去，并把它里面所有控件的
+//      类名 / 标题 / 当前值全打出来 —— 这样就能看到全部功能项。
 //
 // 编译：
 //   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -O0 -g0 -mios-version-min=13.0 \
@@ -25,12 +21,14 @@
 #import <dispatch/dispatch.h>
 
 static NSMutableString *gLog = nil;
+static UIWindow *gPanelWin = nil;
+
 static void QZAdd(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     if (!gLog) gLog = [NSMutableString new];
-    if (gLog.length < 60000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
+    if (gLog.length < 80000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
     @try { [UIPasteboard generalPasteboard].string = gLog; } @catch (NSException *e) { }
 }
 
@@ -39,71 +37,57 @@ static BOOL z_isFeatureEnabled(id self, SEL _cmd, NSString *key) {
     return YES;
 }
 
-// 系统窗口白名单：这些不要动
-static BOOL QZSysWindow(NSString *cn) {
-    return [cn hasPrefix:@"UI"] || [cn hasPrefix:@"_UI"] || [cn hasPrefix:@"UIText"] ||
-           [cn isEqualToString:@"UIWindow"];
-}
-
-static void QZWalk(UIView *v, int d, NSMutableString *out, BOOL fix) {
+// 把一个视图树里所有控件的名字/标题/值打出来
+static void QZDumpCtl(UIView *v, int d) {
     if (!v || d > 6) return;
     NSMutableString *pad = [NSMutableString string];
     for (int i = 0; i < d; i++) [pad appendString:@"  "];
-    CGRect f = v.frame;
-    [out appendFormat:@"%@%@ %.0fx%.0f@%.0f,%.0f h=%d a=%.2f\n", pad,
-     NSStringFromClass([v class]), f.size.width, f.size.height, f.origin.x, f.origin.y,
-     (int)v.hidden, v.alpha];
-    if (fix) {
-        if (v.hidden) v.hidden = NO;
-        if (v.alpha < 1.0) v.alpha = 1.0;
+    NSString *extra = @"";
+    if ([v isKindOfClass:[UIButton class]]) {
+        UIButton *b = (UIButton *)v;
+        extra = [NSString stringWithFormat:@"  title=%@", [b titleForState:UIControlStateNormal] ?: @"(nil)"];
+    } else if ([v isKindOfClass:[UISlider class]]) {
+        UISlider *s = (UISlider *)v;
+        extra = [NSString stringWithFormat:@"  value=%.2f min=%.2f max=%.2f", s.value, s.minimumValue, s.maximumValue];
+    } else if ([v isKindOfClass:[UILabel class]]) {
+        extra = [NSString stringWithFormat:@"  text=%@", ((UILabel *)v).text ?: @"(nil)"];
+    } else if ([v isKindOfClass:[UISwitch class]]) {
+        extra = [NSString stringWithFormat:@"  on=%d", (int)((UISwitch *)v).isOn];
     }
-    for (UIView *c in v.subviews) QZWalk(c, d + 1, out, fix);
+    QZAdd(@"%@%@%@", pad, NSStringFromClass([v class]), extra);
+    for (UIView *c in v.subviews) QZDumpCtl(c, d + 1);
 }
 
-// 找悬浮球
-static NSMutableArray *gFabs;
-
-static void QZFindFab(UIView *v, int d) {
-    if (!v || d > 8) return;
-    NSString *cn = NSStringFromClass([v class]);
-    if ([cn hasPrefix:@"TBFab"] || [cn containsString:@"Fab"]) [gFabs addObject:v];
-    for (UIView *c in v.subviews) QZFindFab(c, d + 1);
-}
-
-static void QZRun(void) {
+static void QZShowPanel(void) {
     @autoreleasepool {
-        NSMutableString *out = [NSMutableString stringWithString:@"=== WINDOWS ==="];
-        UIApplication *app = [UIApplication sharedApplication];
-        for (UIWindow *w in app.windows) {
-            NSString *cn = NSStringFromClass([w class]);
-            CGRect f = w.frame;
-            [out appendFormat:@"\n[%@] %.0fx%.0f level=%.0f h=%d a=%.2f subviews=%lu",
-             cn, f.size.width, f.size.height, w.windowLevel, (int)w.hidden, w.alpha,
-             (unsigned long)w.subviews.count];
-            if (!QZSysWindow(cn)) {
-                w.hidden = NO;
-                w.alpha = 1.0;
-                w.windowLevel = UIWindowLevelAlert - 1;
-                [out appendString:@"  → 已强制显示"];
-            }
-            QZWalk(w, 1, out, YES);
-        }
-        QZAdd(@"%@", out);
+        Class pc = NSClassFromString(@"NCGPanel");
+        QZAdd(@"=== NCGPanel = %@ ===", pc ? @"found" : @"nil");
+        if (!pc) return;
 
-        gFabs = [NSMutableArray array];
-        for (UIWindow *w in app.windows) QZFindFab(w, 1);
-        QZAdd(@"=== FAB 找到 %lu 个 ===", (unsigned long)gFabs.count);
-        for (UIView *v in gFabs) {
-            v.hidden = NO;
-            v.alpha = 1.0;
-            v.backgroundColor = [UIColor redColor];
-            v.layer.borderWidth = 3;
-            v.layer.borderColor = [UIColor yellowColor].CGColor;
-            v.userInteractionEnabled = YES;
-            [v.superview bringSubviewToFront:v];
-            CGRect f = v.frame;
-            QZAdd(@"[FAB] %@ %.0fx%.0f@%.0f,%.0f 已点亮",
-                  NSStringFromClass([v class]), f.size.width, f.size.height, f.origin.x, f.origin.y);
+        UIWindow *w = [[UIWindow alloc] initWithFrame:CGRectMake(0, 100, 1080, 620)];
+        w.windowLevel = 2100;
+        w.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.92];
+        w.hidden = NO;
+        gPanelWin = w;
+
+        id panel = nil;
+        @try {
+            panel = [[pc alloc] initWithFrame:w.bounds];
+        } @catch (NSException *e) { QZAdd(@"init 异常 %@", e); }
+        if (!panel) { QZAdd(@"panel=nil"); return; }
+
+        if ([panel isKindOfClass:[UIView class]]) {
+            UIView *pv = (UIView *)panel;
+            pv.frame = w.bounds;
+            [w addSubview:pv];
+            @try {
+                if ([pv respondsToSelector:@selector(applyUI)]) [(id)pv performSelector:@selector(applyUI)];
+                if ([pv respondsToSelector:@selector(refreshViewLabels)]) [(id)pv performSelector:@selector(refreshViewLabels)];
+            } @catch (NSException *e) { QZAdd(@"applyUI 异常 %@", e); }
+            QZAdd(@"--- 面板里的控件 ---");
+            QZDumpCtl(pv, 1);
+        } else {
+            QZAdd(@"NCGPanel 不是 UIView，它是 %@", NSStringFromClass([panel class]));
         }
     }
 }
@@ -111,13 +95,13 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ44 ctor");
+        QZAdd(@"QZ45 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
             if (m) { method_setImplementation(m, (IMP)z_isFeatureEnabled); QZAdd(@"AuthCore 已接管"); }
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ QZRun(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ QZShowPanel(); });
     }
 }
