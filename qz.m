@@ -3,14 +3,12 @@
 
 
 
-
-
-// ===== qz.m  v68  (2026-12-13) =====
+// ===== qz.m  v70  (2026-12-13) =====
 // kuni：面板已能显示，但触摸送不进去 —— 改用"输入桥"自己转发点击/拖动
 //   1) TBPopup 是 UIWindow，按窗口显示（level 2100）
 //   2) 在内容上盖一层透明视图，自己接管 点击/拖动
 //   3) 点到哪个控件，就用代码触发它的动作（开关翻转 / 按钮 TouchUpInside / 滑条改值）
-// 首行日志应为：QZ68 ctor
+// 首行日志应为：QZ70 ctor
 // 日志只保留 6 行结果，不再打印控件清单
 // ===================================
 
@@ -23,6 +21,7 @@ static NSMutableString *gLog = nil;
 static UIView *gRoot = nil;        // contentRoot
 static UIView *gOverlay = nil;     // 我们的输入桥
 static UISlider *gDragSlider = nil;
+static id gPopup = nil;
 
 static void QZClip(void);
 static void QZAdd(NSString *fmt, ...) {
@@ -36,6 +35,14 @@ static void QZAdd(NSString *fmt, ...) {
 static void QZClip(void) { @try { [UIPasteboard generalPasteboard].string = gLog; } @catch (NSException *e) {} }
 
 static BOOL z_isFeatureEnabled(id self, SEL _cmd, NSString *key) { return YES; }
+
+// 证明"开关是不是真的生效"：看外挂自己有没有把设置写进 NSUserDefaults
+static IMP o_setObj;
+static void z_setObj(id self, SEL _cmd, id v, NSString *k) {
+    if (k && ![k hasPrefix:@"NS"] && ![k hasPrefix:@"Apple"])
+        QZAdd(@"[UD] %@ = %@", k, v);
+    ((void (*)(id, SEL, id, NSString *))o_setObj)(self, _cmd, v, k);
+}
 
 @interface NSObject (QZTB)
 - (instancetype)initWithFrame:(CGRect)frame specs:(id)specs;
@@ -74,7 +81,25 @@ static UIControl *QZControlAt(CGPoint pInRoot) {
 - (void)onTap:(UITapGestureRecognizer *)g {
     CGPoint p = [g locationInView:gRoot];
     UIControl *c = QZControlAt(p);
-    if (!c) { QZAdd(@"[tap] 该位置无控件"); return; }
+    if (!c) {
+        // 没点到 UIControl：看看是不是左侧标签栏（那 5 个是纯 UIView + 手势）
+        NSArray *rail = nil;
+        @try { rail = [gPopup valueForKey:@"railBtns"]; } @catch (NSException *e) {}
+        for (UIView *b in rail) {
+            CGRect r = [b convertRect:b.bounds toView:gRoot];
+            if (p.x >= r.origin.x && p.x <= r.origin.x + r.size.width &&
+                p.y >= r.origin.y && p.y <= r.origin.y + r.size.height) {
+                @try {
+                    [(id)gPopup performSelector:@selector(onTabTap:) withObject:b];
+                    [(id)gPopup performSelector:@selector(rebuildPage)];
+                } @catch (NSException *e) { QZAdd(@"[tab] 异常 %@", e); }
+                QZAdd(@"[tab] 切到 %lu", (unsigned long)[rail indexOfObject:b]);
+                return;
+            }
+        }
+        QZAdd(@"[tap] 该位置无控件");
+        return;
+    }
     if ([c isKindOfClass:[UISwitch class]]) {
         UISwitch *sw = (UISwitch *)c;
         sw.on = !sw.isOn;
@@ -140,6 +165,7 @@ static void QZRun(void) {
         @try { root = [popup valueForKey:@"contentRoot"]; } @catch (NSException *e) {}
         if (!root) { QZAdd(@"contentRoot nil"); return; }
         gRoot = root;
+        gPopup = popup;
         root.frame = pv.bounds;
         [pv addSubview:root];
 
@@ -210,7 +236,7 @@ static void QZRun(void) {
         [pv layoutIfNeeded];
         root.frame = pv.bounds;
         QZAdd(@"root frame=%@ subviews=%lu", NSStringFromCGRect(root.frame), (unsigned long)root.subviews.count);
-        QZAdd(@"QZ68 面板已就绪：窗口=%@ 输入桥=%@",
+        QZAdd(@"QZ70 面板已就绪：窗口=%@ 输入桥=%@",
               [popup isKindOfClass:[UIWindow class]] ? @"UIWindow" : @"UIView",
               gOverlay ? @"on" : @"off");
         QZAdd(@"点一下开关试试；拖动滑条也可以");
@@ -220,7 +246,11 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ68 ctor");
+        QZAdd(@"QZ70 ctor");
+        Class UD = [NSUserDefaults class];
+        Method mSet = class_getInstanceMethod(UD, @selector(setObject:forKey:));
+        if (mSet) { o_setObj = method_getImplementation(mSet);
+                    method_setImplementation(mSet, (IMP)z_setObj); }
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
