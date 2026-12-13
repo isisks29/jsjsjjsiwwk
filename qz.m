@@ -1,13 +1,10 @@
-// ===== qz.m  v78  (2026-12-13) =====
-// 目标：把 kuni 的"功能逻辑"挖出来 —— 它每个功能都对应一个 NCFSpec
-//   NCFSpec 里写着：className / fieldName / 偏移 / 写入类型 / 数值 / 校验容差
-//   也就是"改哪个类的哪个字段、偏移多少、写什么值"——这就是全部功能逻辑
-//
-// 做法：
-//   1) 拦截 -[NCFCtrl initWithSpec:]，把每个 spec 的全部字段打到剪贴板
-//   2) 读沙盒里的 ncg.log / rpc_diag.log（它自己的诊断日志）
-//   3) 顺便把 NSUserDefaults 里 recipe 相关键打出来
-// 首行日志应为：QZ78 ctor
+// ===== qz.m  v80  (2026-12-13) =====
+// 一次抓全：把 kuni 里"功能逻辑相关"的类的每一次方法调用都记录下来
+//   目标类：NCFSpec / NCFCtrl / NCFResolver / JHOffsetLoader /
+//           JHRecipeLoader / JHMemoryRecipes / JHMemoryBridge
+// 手法：把这些类的方法 IMP 全换成 _objc_msgForward，在 forwardInvocation: 里
+//       打印 selector + 参数 + 返回值，然后临时换回原 IMP 真正执行。
+// 首行日志应为：QZ80 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -15,70 +12,118 @@
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
 
+extern void _objc_msgForward(void);
+
 static NSMutableString *gLog = nil;
+static NSMutableDictionary *gOrig = nil;   // "cls|sel" -> NSValue(IMP)
+
 static void QZClip(void);
 static void QZAdd(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     if (!gLog) gLog = [NSMutableString new];
-    if (gLog.length < 400000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
+    if (gLog.length < 500000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
     QZClip();
 }
 static void QZClip(void) { @try { [UIPasteboard generalPasteboard].string = gLog; } @catch (NSException *e) {} }
 
-// 把 NCFSpec 的所有属性读出来
-static void QZDumpSpec(id spec) {
-    if (!spec) return;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"[SPEC] %@", NSStringFromClass([spec class])];
-    NSArray *fields = @[@"key", @"label", @"className", @"fieldName", @"fieldPath",
-                        @"offsets", @"writeType", @"writeI32", @"writeF32",
-                        @"verifyEnabled", @"verifyTolerance", @"moduleName",
-                        @"invokeClass", @"invokeMethod", @"recipe", @"saveOnly", @"oneShot"];
-    for (NSString *f in fields) {
-        @try {
-            id v = [spec valueForKey:f];
-            if (v) [s appendFormat:@"\n   %@ = %@", f, v];
-        } @catch (NSException *e) {}
-    }
-    QZAdd(@"%@", s);
+static NSString *QZKey(Class c, SEL s) {
+    return [NSString stringWithFormat:@"%s|%s", class_getName(c), sel_getName(s)];
 }
 
-static IMP o_initWithSpec;
-static id z_initWithSpec(id self, SEL _cmd, id spec) {
-    QZDumpSpec(spec);
-    return ((id (*)(id, SEL, id))o_initWithSpec)(self, _cmd, spec);
+// 安全的参数打印（只处理对象类型，其余跳过）
+static NSString *QZArgs(NSInvocation *inv) {
+    NSMethodSignature *sig = inv.methodSignature;
+    NSUInteger n = sig.numberOfArguments;
+    NSMutableString *s = [NSMutableString string];
+    for (NSUInteger i = 2; i < n; i++) {
+        const char *t = [sig getArgumentTypeAtIndex:i];
+        if (t && t[0] == '@') {
+            __unsafe_unretained id arg = nil;
+            @try { [inv getArgument:&arg atIndex:i]; } @catch (NSException *e) { continue; }
+            if (arg) [s appendFormat:@" %@", [arg description]];
+        } else if (t && (t[0] == 'i' || t[0] == 'q' || t[0] == 'I' || t[0] == 'Q' || t[0] == 'B')) {
+            long long v = 0;
+            @try { [inv getArgument:&v atIndex:i]; } @catch (NSException *e) { continue; }
+            [s appendFormat:@" %lld", v];
+        }
+    }
+    return s;
+}
+
+static void z_forward(id self, SEL _cmd, NSInvocation *inv) {
+    Class cls = object_getClass(self);
+    SEL sel = inv.selector;
+    NSString *key = QZKey(cls, sel);
+    IMP orig = NULL;
+    @try { orig = (IMP)[gOrig[key] pointerValue]; } @catch (NSException *e) {}
+
+    QZAdd(@"[CALL] %s %@%@", class_getName(cls), NSStringFromSelector(sel), QZArgs(inv));
+
+    if (!orig) { return; }
+    Method m = class_getInstanceMethod(cls, sel);
+    if (m) method_setImplementation(m, orig);
+    @try { [inv invoke]; } @catch (NSException *e) { QZAdd(@"   !! 异常 %@", e); }
+    if (m) method_setImplementation(m, (IMP)_objc_msgForward);
+
+    // 返回值
+    const char *rt = inv.methodSignature.methodReturnType;
+    if (rt && rt[0] == '@') {
+        __unsafe_unretained id r = nil;
+        @try { [inv getReturnValue:&r]; } @catch (NSException *e) {}
+        if (r) QZAdd(@"   -> %@", [r description]);
+    } else if (rt && rt[0] == 'B') {
+        BOOL b = 0; @try { [inv getReturnValue:&b]; } @catch (NSException *e) {}
+        QZAdd(@"   -> %d", (int)b);
+    } else if (rt && (rt[0] == 'q' || rt[0] == 'i')) {
+        long long v = 0; @try { [inv getReturnValue:&v]; } @catch (NSException *e) {}
+        QZAdd(@"   -> %lld", v);
+    }
+}
+
+static void QZHookClass(const char *name) {
+    Class c = NSClassFromString([NSString stringWithUTF8String:name]);
+    if (!c) { QZAdd(@"!! 没有类 %s", name); return; }
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    int hooked = 0;
+    for (unsigned int i = 0; i < n; i++) {
+        SEL sel = method_getName(ms[i]);
+        IMP old = method_getImplementation(ms[i]);
+        if (old == (IMP)_objc_msgForward) continue;
+        gOrig[QZKey(c, sel)] = [NSValue valueWithPointer:old];
+        method_setImplementation(ms[i], (IMP)_objc_msgForward);
+        hooked++;
+    }
+    free(ms);
+    class_replaceMethod(c, @selector(forwardInvocation:), (IMP)z_forward, "v@:@");
+    QZAdd(@"hook %s : %d 个方法", name, hooked);
 }
 
 static void QZDumpFile(NSString *name) {
     NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:[@"Documents/" stringByAppendingString:name]];
     NSData *d = [NSData dataWithContentsOfFile:p];
-    if (!d.length) { QZAdd(@"=== %@ : 不存在 ===", name); return; }
-    NSUInteger n = MIN(d.length, 6000);
+    if (!d.length) { QZAdd(@"=== %@: 无 ===", name); return; }
+    NSUInteger n = MIN(d.length, 4000);
     NSData *sub = [d subdataWithRange:NSMakeRange(d.length - n, n)];
     NSString *s = [[NSString alloc] initWithData:sub encoding:NSUTF8StringEncoding];
-    QZAdd(@"=== %@ (尾 %lu 字节) ===\n%@", name, (unsigned long)n, s ?: @"(bin)");
+    QZAdd(@"=== %@ ===\n%@", name, s ?: @"(bin)");
 }
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ78 ctor");
+        QZAdd(@"QZ80 ctor");
+        gOrig = [NSMutableDictionary dictionary];
+        const char *names[] = {"NCFSpec", "NCFCtrl", "NCFResolver",
+                               "JHOffsetLoader", "JHRecipeLoader",
+                               "JHMemoryRecipes", "JHMemoryBridge"};
+        for (int i = 0; i < 7; i++) QZHookClass(names[i]);
 
-        Class ctrl = NSClassFromString(@"NCFCtrl");
-        if (ctrl) {
-            Method m = class_getInstanceMethod(ctrl, @selector(initWithSpec:));
-            if (m) { o_initWithSpec = method_getImplementation(m);
-                     method_setImplementation(m, (IMP)z_initWithSpec);
-                     QZAdd(@"已接管 NCFCtrl initWithSpec:"); }
-        } else QZAdd(@"NCFCtrl 不存在");
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            @autoreleasepool {
-                QZDumpFile(@"ncg.log");
-                QZDumpFile(@"rpc_diag.log");
-            }
+            @autoreleasepool { QZDumpFile(@"ncg.log"); QZDumpFile(@"rpc_diag.log"); }
         });
     }
 }
