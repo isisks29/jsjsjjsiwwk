@@ -1,9 +1,6 @@
-
-
-
-// ===== qz.m  v62  (2026-12-13) =====
-// kuni：关掉装饰层(_fxView/_secureCanvas)的触摸，只让控件可点
-// 首行日志应为：QZ62 ctor
+// ===== qz.m  v63  (2026-12-13) =====
+// kuni：TBPopup 可能是 UIWindow 子类——按窗口方式显示，而不是当 subview
+// 首行日志应为：QZ63 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -108,13 +105,21 @@ static void QZRun(void) {
                     root.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.94]; }
 
         UIWindow *kw = QZKeyWin();
-        if (kw) {
+        BOOL isWin = [popup isKindOfClass:[UIWindow class]];
+        QZAdd(@"popup 是 UIWindow? %@", isWin ? @"YES" : @"no");
+        if (isWin) {
+            // ★ 它自己就是一个窗口：设层级、显示即可（绝不能再 addSubview 到别的窗口）
+            UIWindow *pw = (UIWindow *)popup;
+            pw.frame = CGRectMake(20, 50, 1040, 720);
+            pw.windowLevel = 2100;
+            pw.hidden = NO;
+            pw.alpha = 1.0;
+            QZAdd(@"按窗口显示: level=%.0f", pw.windowLevel);
+        } else if (kw) {
             pv.frame = CGRectMake(20, 50, 1040, 720);
             pv.layer.cornerRadius = 10; pv.clipsToBounds = YES;
             [kw addSubview:pv];
-            UIView *cur = pv;
-            while (cur) { cur.userInteractionEnabled = YES; cur = cur.superview; }
-            QZAdd(@"已挂到 %@", NSStringFromClass([kw class]));
+            QZAdd(@"按视图挂到 %@", NSStringFromClass([kw class]));
         }
 
         // 合球球
@@ -194,7 +199,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ62 ctor");
+        QZAdd(@"QZ63 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
