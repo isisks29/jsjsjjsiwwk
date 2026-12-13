@@ -1,13 +1,9 @@
-
-
-
-
-// ===== qz.m  v73  (2026-12-13) =====
+// ===== qz.m  v76  (2026-12-13) =====
 // kuni：面板可用 + 可关闭 + 悬浮球入口；日志只留关键行
 //   1) 面板按窗口显示（keyWindow 挂载），2600 层触摸窗口转发点击
 //   2) 点「✕」= 隐藏面板；左上角出现一个小球「A」，点球 = 显示/隐藏面板
 //   3) 日志只输出 [tap]/[tab]/[drag] 和外挂自己的设置键（JH./Beauty./TB./RF./NCG）
-// 首行日志应为：QZ73 ctor
+// 首行日志应为：QZ76 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -168,6 +164,28 @@ static UIControl *QZControlAt(CGPoint pInRoot) {
 static QZBridge *gBridge = nil;
 static QZBall *gBall = nil;
 
+#define QZ_TAG 0x515A
+
+static NSArray *QZFilterWindows(NSArray *arr) {
+    if (![arr isKindOfClass:[NSArray class]]) return arr;
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:arr.count];
+    for (id w in arr) {
+        if ([w isKindOfClass:[UIView class]] && ((UIView *)w).tag == QZ_TAG) continue;
+        [out addObject:w];
+    }
+    return out;
+}
+
+static IMP o_appWindows, o_sceneWindows;
+static NSArray *z_appWindows(id self, SEL _cmd) {
+    NSArray *r = ((NSArray *(*)(id, SEL))o_appWindows)(self, _cmd);
+    return QZFilterWindows(r);
+}
+static NSArray *z_sceneWindows(id self, SEL _cmd) {
+    NSArray *r = ((NSArray *(*)(id, SEL))o_sceneWindows)(self, _cmd);
+    return QZFilterWindows(r);
+}
+
 static UIWindow *QZKeyWin(void) {
     UIApplication *app = [UIApplication sharedApplication];
     for (UIWindow *w in app.windows) if (w.isKeyWindow) return w;
@@ -178,6 +196,7 @@ static UIWindow *QZKeyWin(void) {
 static void QZMakeBall(UIWindowScene *scene) {
     if (gBallWin) return;
     gBallWin = [[UIWindow alloc] initWithFrame:CGRectMake(8, 90, 60, 60)];
+    gBallWin.tag = QZ_TAG;
     gBallWin.windowLevel = 2601;
     gBallWin.backgroundColor = [UIColor clearColor];
     if (@available(iOS 13.0, *)) { if (scene) gBallWin.windowScene = scene; }
@@ -235,6 +254,7 @@ static void QZRun(void) {
         if ([popup isKindOfClass:[UIWindow class]]) {
             UIWindow *pw = (UIWindow *)popup;
             pw.frame = CGRectMake(20, 50, 1040, 720);
+            pw.tag = QZ_TAG;
             pw.windowLevel = 2100;
             if (@available(iOS 13.0, *)) { if (scene) pw.windowScene = scene; }
             pw.hidden = NO;
@@ -255,6 +275,7 @@ static void QZRun(void) {
 
         if (!gTouchWin) {
             gTouchWin = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 1080, 810)];
+            gTouchWin.tag = QZ_TAG;
             gTouchWin.windowLevel = 2600;
             gTouchWin.backgroundColor = [UIColor clearColor];
             if (@available(iOS 13.0, *)) { if (scene) gTouchWin.windowScene = scene; }
@@ -264,15 +285,56 @@ static void QZRun(void) {
             gTouchWin.hidden = NO;
         }
 
+        // ★ 过检测：外挂自己有一套 applyBypass，这里全部启用
+        @try {
+            id mgr = [NSClassFromString(@"TBManager") new];
+            if ([mgr respondsToSelector:@selector(applyBypassAll)]) {
+                [mgr performSelector:@selector(applyBypassAll)];
+                QZAdd(@"[BYPASS] TBManager applyBypassAll 已调用");
+            }
+        } @catch (NSException *e) { QZAdd(@"[BYPASS] manager 异常 %@", e); }
+        @try {
+            if ([popup respondsToSelector:@selector(applyBypass:)]) {
+                NSMethodSignature *sg = [popup methodSignatureForSelector:@selector(applyBypass:)];
+                NSInvocation *iv = [NSInvocation invocationWithMethodSignature:sg];
+                [iv setTarget:popup]; [iv setSelector:@selector(applyBypass:)];
+                BOOL yes = YES;
+                [iv setArgument:&yes atIndex:2];
+                [iv invoke];
+                QZAdd(@"[BYPASS] TBPopup applyBypass:YES 已调用");
+            }
+        } @catch (NSException *e) { QZAdd(@"[BYPASS] popup 异常 %@", e); }
+
         QZMakeBall(scene);
-        QZAdd(@"QZ73 就绪");
+        QZAdd(@"QZ76 就绪");
     }
 }
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ73 ctor");
+        QZAdd(@"QZ76 ctor");
+
+        // ★ 关键：kuni 里有两个字符串 —— MenuUnlockExpireTS / LicenseChange
+        //    前者是"菜单解锁到期时间戳"。写一个很远的将来，让它的授权判定直接通过。
+        NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+        double far = 4102444800.0;              // 2100-01-01
+        [ud setObject:@(far) forKey:@"MenuUnlockExpireTS"];
+        [ud setObject:@(far * 1000.0) forKey:@"MenuUnlockExpireTS_ms"];
+        [ud setDouble:far forKey:@"MenuUnlockExpireTS"];
+        [ud setBool:YES forKey:@"MenuUnlocked"];
+        [ud synchronize];
+        QZAdd(@"[LIC] MenuUnlockExpireTS -> %.0f", far);
+        // 让游戏枚举窗口时看不到我们的窗口
+        {
+            Method m1 = class_getInstanceMethod([UIApplication class], @selector(windows));
+            if (m1) { o_appWindows = method_getImplementation(m1);
+                      method_setImplementation(m1, (IMP)z_appWindows); }
+            Class WS = NSClassFromString(@"UIWindowScene");
+            Method m2 = class_getInstanceMethod(WS, @selector(windows));
+            if (m2) { o_sceneWindows = method_getImplementation(m2);
+                      method_setImplementation(m2, (IMP)z_sceneWindows); }
+        }
         Class UD = [NSUserDefaults class];
         Method mSet = class_getInstanceMethod(UD, @selector(setObject:forKey:));
         if (mSet) { o_setObj = method_getImplementation(mSet);
@@ -282,6 +344,15 @@ static void QZInit(void) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
             if (m) method_setImplementation(m, (IMP)z_isFeatureEnabled);
         }
+        // 广播授权变化通知，让它自己重算状态
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @try {
+                [[NSNotificationCenter defaultCenter] postNotificationName:@"LicenseChange" object:nil];
+                QZAdd(@"[LIC] 已广播 LicenseChange");
+            } @catch (NSException *e) {}
+        });
+
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ QZRun(); });
     }
