@@ -1,11 +1,11 @@
-// ===== qz.m  v55  (2026-12-13)  强制可见 + 打开合球球 =====
+// ===== qz.m  v56  (2026-12-13)  排查触摸命中 + 正确打开合球球 =====
 // 作用：kuni —— 把 TBPopup 真正拼起来
 //   发现：popup.subviews == 0，但它的 ivar _contentRoot 里其实已经有整套 UI
 //        （_rail 5 个标签按钮 / _mainCol / _pageContainer / _pageVBox ...），
 //        只是 _contentRoot 从来没被 addSubview 到 popup 上。
 //   做法：KVC 取出 contentRoot → 挂上去 → 设 _curPage → rebuildPage
 //   另外：不再用全屏 UIWindow（那会挡住游戏），直接挂到 keyWindow 的固定区域。
-// 首行日志应为：QZ55 ctor
+// 首行日志应为：QZ56 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -154,7 +154,18 @@ static void QZRun(void) {
             @try {
                 Class TBM2 = NSClassFromString(@"TBManager");
                 id mgr = [TBM2 new];
-                [mgr setValue:@1 forKey:@"basketVisible"];
+                SEL sv = NSSelectorFromString(@"setBasketVisible:");
+                if ([mgr respondsToSelector:sv]) {
+                    NSMethodSignature *sg = [mgr methodSignatureForSelector:sv];
+                    NSInvocation *iv = [NSInvocation invocationWithMethodSignature:sg];
+                    [iv setTarget:mgr]; [iv setSelector:sv];
+                    BOOL yes = YES;
+                    [iv setArgument:&yes atIndex:2];
+                    [iv invoke];
+                    QZAdd(@"已调用 setBasketVisible:YES");
+                } else {
+                    QZAdd(@"没有 setBasketVisible:");
+                }
                 SEL bs = NSSelectorFromString(@"basket");
                 if ([mgr respondsToSelector:bs]) {
 #pragma clang diagnostic push
@@ -170,6 +181,25 @@ static void QZRun(void) {
                 }
             } @catch (NSException *e) { QZAdd(@"basket 异常 %@", e); }
         }
+
+        // 触摸命中诊断
+        @try {
+            UIView *r = root;
+            UIView *cur = r;
+            while (cur) { cur.userInteractionEnabled = YES; cur = cur.superview; }
+            pv.userInteractionEnabled = YES;
+
+            CGPoint pInWin = CGPointMake(pv.frame.origin.x + 300, pv.frame.origin.y + 200);
+            UIView *hit = [kw hitTest:pInWin withEvent:nil];
+            QZAdd(@"hitTest at %@ -> %@", NSStringFromCGPoint(pInWin), hit ? NSStringFromClass([hit class]) : @"nil");
+            QZAdd(@"popup.userInteractionEnabled=%d hidden=%d alpha=%.2f window=%@",
+                  (int)pv.userInteractionEnabled, (int)pv.hidden, pv.alpha,
+                  pv.window ? NSStringFromClass([pv.window class]) : @"nil");
+            // 页面行里到底有没有控件
+            UIScrollView *sc = [popup valueForKey:@"pageContainer"];
+            QZAdd(@"pageContainer subviews=%lu 内容高度=%.0f",
+                  (unsigned long)sc.subviews.count, sc.contentSize.height);
+        } @catch (NSException *e) { QZAdd(@"命中诊断异常 %@", e); }
 
         QZHarvest(@"挂载后");
         QZClip();
@@ -188,7 +218,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ55 ctor");
+        QZAdd(@"QZ56 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
