@@ -1,7 +1,6 @@
 
 
 
-
 // ===== qz.m  v72  (2026-12-13) =====
 // kuni：面板可用 + 可关闭 + 悬浮球入口；日志只留关键行
 //   1) 面板按窗口显示（keyWindow 挂载），2600 层触摸窗口转发点击
@@ -156,7 +155,7 @@ static UIControl *QZControlAt(CGPoint pInRoot) {
     UIView *v = g.view;
     CGPoint t = [g translationInView:v.superview];
     v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
-    [g setTranslation:CGPointZero inView:v.superview];
+    [g setTranslation:CGPointMake(0, 0) inView:v.superview];
 }
 @end
 
