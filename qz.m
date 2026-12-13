@@ -2,12 +2,12 @@
 
 
 
-// ===== qz.m  v67  (2026-12-13) =====
+// ===== qz.m  v68  (2026-12-13) =====
 // kuni：面板已能显示，但触摸送不进去 —— 改用"输入桥"自己转发点击/拖动
 //   1) TBPopup 是 UIWindow，按窗口显示（level 2100）
 //   2) 在内容上盖一层透明视图，自己接管 点击/拖动
 //   3) 点到哪个控件，就用代码触发它的动作（开关翻转 / 按钮 TouchUpInside / 滑条改值）
-// 首行日志应为：QZ67 ctor
+// 首行日志应为：QZ68 ctor
 // 日志只保留 6 行结果，不再打印控件清单
 // ===================================
 
@@ -50,6 +50,16 @@ static UIControl *QZControlAt(CGPoint pInRoot) {
     }
     return nil;
 }
+
+// 只在自己那块矩形内接收触摸，其余位置放行给游戏
+@interface QZHitView : UIView
+@property (nonatomic) CGRect liveRect;
+@end
+@implementation QZHitView
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return CGRectContainsPoint(self.liveRect, point);
+}
+@end
 
 @interface QZBridge : NSObject
 @end
@@ -161,28 +171,40 @@ static void QZRun(void) {
             [QZKeyWin() addSubview:pv];
         }
 
-        // 输入桥：直接挂在 keyWindow 上（触摸只送到 keyWindow，挂在面板里收不到）
+        // 输入桥：新建一个 2600 层的高层窗口，只覆盖面板那块区域
         UIWindow *kw2 = QZKeyWin();
-        gOverlay = [[UIView alloc] initWithFrame:CGRectMake(20, 50, 1040, 720)];
-        gOverlay.backgroundColor = [UIColor clearColor];
-        gOverlay.userInteractionEnabled = YES;
+        QZHitView *hv = [[QZHitView alloc] initWithFrame:CGRectMake(0, 0, 1080, 810)];
+        hv.liveRect = CGRectMake(20, 50, 1040, 720);
+        hv.backgroundColor = [UIColor clearColor];
+        hv.userInteractionEnabled = YES;
+        gOverlay = hv;
         gBridge = [QZBridge new];
         UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:gBridge action:@selector(onTap:)];
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:gBridge action:@selector(onPan:)];
         [gOverlay addGestureRecognizer:tap];
         [gOverlay addGestureRecognizer:pan];
-        if (kw2) {
-            [kw2 addSubview:gOverlay];      // ← 关键：挂在 keyWindow 最上层
-            QZAdd(@"输入桥挂在 keyWindow: %@", NSStringFromClass([kw2 class]));
+        static UIWindow *touchWin = nil;
+        if (!touchWin) {
+            touchWin = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 1080, 810)];
+            touchWin.windowLevel = 2600;          // 比面板(2100)和宏按钮(2200)都高
+            touchWin.backgroundColor = [UIColor clearColor];
+            if (@available(iOS 13.0, *)) {
+                if (kw2) touchWin.windowScene = kw2.windowScene;   // 没这句窗口不显示
+            }
+            UIViewController *vc = [UIViewController new];
+            vc.view = hv;
+            touchWin.rootViewController = vc;
+            touchWin.hidden = NO;
         } else {
-            [root addSubview:gOverlay];
-            QZAdd(@"输入桥退回面板内部");
+            touchWin.rootViewController.view = hv;
+            touchWin.hidden = NO;
         }
+        QZAdd(@"触摸窗口 level=2600 scene=%@", touchWin.windowScene ? @"ok" : @"nil");
 
         [pv layoutIfNeeded];
         root.frame = pv.bounds;
         QZAdd(@"root frame=%@ subviews=%lu", NSStringFromCGRect(root.frame), (unsigned long)root.subviews.count);
-        QZAdd(@"QZ67 面板已就绪：窗口=%@ 输入桥=%@",
+        QZAdd(@"QZ68 面板已就绪：窗口=%@ 输入桥=%@",
               [popup isKindOfClass:[UIWindow class]] ? @"UIWindow" : @"UIView",
               gOverlay ? @"on" : @"off");
         QZAdd(@"点一下开关试试；拖动滑条也可以");
@@ -192,7 +214,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ67 ctor");
+        QZAdd(@"QZ68 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
