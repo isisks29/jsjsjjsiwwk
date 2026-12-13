@@ -2,12 +2,12 @@
 
 
 
-// ===== qz.m  v65  (2026-12-13) =====
+// ===== qz.m  v66  (2026-12-13) =====
 // kuni：面板已能显示，但触摸送不进去 —— 改用"输入桥"自己转发点击/拖动
 //   1) TBPopup 是 UIWindow，按窗口显示（level 2100）
 //   2) 在内容上盖一层透明视图，自己接管 点击/拖动
 //   3) 点到哪个控件，就用代码触发它的动作（开关翻转 / 按钮 TouchUpInside / 滑条改值）
-// 首行日志应为：QZ65 ctor
+// 首行日志应为：QZ66 ctor
 // 日志只保留 6 行结果，不再打印控件清单
 // ===================================
 
@@ -147,7 +147,16 @@ static void QZRun(void) {
             pw.alpha = 1.0;
             [pw layoutIfNeeded];
             root.frame = pw.bounds;
-            QZAdd(@"窗口 frame=%@ bounds=%@", NSStringFromCGRect(pw.frame), NSStringFromCGRect(pw.bounds));
+            // 关键：v62 能显示，就是因为它被当成子视图挂进了 keyWindow，
+            // 这里两种方式都做一遍（窗口 + 挂到 keyWindow）
+            UIWindow *kw = QZKeyWin();
+            if (kw && pw.superview == nil) {
+                [kw addSubview:pw];
+                QZAdd(@"已同时挂到 keyWindow");
+            }
+            QZAdd(@"窗口 frame=%@ 父视图=%@",
+                  NSStringFromCGRect(pw.frame),
+                  pw.superview ? NSStringFromClass([pw.superview class]) : @"nil");
         } else if (QZKeyWin()) {
             [QZKeyWin() addSubview:pv];
         }
@@ -167,7 +176,7 @@ static void QZRun(void) {
         [pv layoutIfNeeded];
         root.frame = pv.bounds;
         QZAdd(@"root frame=%@ subviews=%lu", NSStringFromCGRect(root.frame), (unsigned long)root.subviews.count);
-        QZAdd(@"QZ65 面板已就绪：窗口=%@ 输入桥=%@",
+        QZAdd(@"QZ66 面板已就绪：窗口=%@ 输入桥=%@",
               [popup isKindOfClass:[UIWindow class]] ? @"UIWindow" : @"UIView",
               gOverlay ? @"on" : @"off");
         QZAdd(@"点一下开关试试；拖动滑条也可以");
@@ -177,7 +186,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ65 ctor");
+        QZAdd(@"QZ66 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
