@@ -1,14 +1,10 @@
 
-
-
-
-
-// ===== qz.m  v70  (2026-12-13) =====
+// ===== qz.m  v71  (2026-12-13) =====
 // kuni：面板已能显示，但触摸送不进去 —— 改用"输入桥"自己转发点击/拖动
 //   1) TBPopup 是 UIWindow，按窗口显示（level 2100）
 //   2) 在内容上盖一层透明视图，自己接管 点击/拖动
 //   3) 点到哪个控件，就用代码触发它的动作（开关翻转 / 按钮 TouchUpInside / 滑条改值）
-// 首行日志应为：QZ70 ctor
+// 首行日志应为：QZ71 ctor
 // 日志只保留 6 行结果，不再打印控件清单
 // ===================================
 
@@ -34,7 +30,12 @@ static void QZAdd(NSString *fmt, ...) {
 }
 static void QZClip(void) { @try { [UIPasteboard generalPasteboard].string = gLog; } @catch (NSException *e) {} }
 
-static BOOL z_isFeatureEnabled(id self, SEL _cmd, NSString *key) { return YES; }
+// +[AuthCore isFeatureEnabled:] 的签名是 B20@0:8I16 —— 参数是 int，不是字符串！
+static BOOL z_isFeatureEnabled(id self, SEL _cmd, uint32_t fid) {
+    static int n = 0;
+    if (n++ < 40) QZAdd(@"[AUTH] isFeatureEnabled(%u) -> YES", fid);
+    return YES;
+}
 
 // 证明"开关是不是真的生效"：看外挂自己有没有把设置写进 NSUserDefaults
 static IMP o_setObj;
@@ -236,7 +237,7 @@ static void QZRun(void) {
         [pv layoutIfNeeded];
         root.frame = pv.bounds;
         QZAdd(@"root frame=%@ subviews=%lu", NSStringFromCGRect(root.frame), (unsigned long)root.subviews.count);
-        QZAdd(@"QZ70 面板已就绪：窗口=%@ 输入桥=%@",
+        QZAdd(@"QZ71 面板已就绪：窗口=%@ 输入桥=%@",
               [popup isKindOfClass:[UIWindow class]] ? @"UIWindow" : @"UIView",
               gOverlay ? @"on" : @"off");
         QZAdd(@"点一下开关试试；拖动滑条也可以");
@@ -246,11 +247,21 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ70 ctor");
+        QZAdd(@"QZ71 ctor");
         Class UD = [NSUserDefaults class];
         Method mSet = class_getInstanceMethod(UD, @selector(setObject:forKey:));
         if (mSet) { o_setObj = method_getImplementation(mSet);
                     method_setImplementation(mSet, (IMP)z_setObj); }
+        Class AC0 = NSClassFromString(@"AuthCore");
+        if (AC0) {
+            @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                id did = [AC0 performSelector:@selector(deviceID)];
+#pragma clang diagnostic pop
+                QZAdd(@"[AUTH] deviceID=%@", did);
+            } @catch (NSException *e) { QZAdd(@"[AUTH] deviceID 异常"); }
+        }
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
