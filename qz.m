@@ -2,6 +2,9 @@
 
 
 
+
+
+
 // ===== qz.m  v68  (2026-12-13) =====
 // kuni：面板已能显示，但触摸送不进去 —— 改用"输入桥"自己转发点击/拖动
 //   1) TBPopup 是 UIWindow，按窗口显示（level 2100）
@@ -57,7 +60,10 @@ static UIControl *QZControlAt(CGPoint pInRoot) {
 @end
 @implementation QZHitView
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    return CGRectContainsPoint(self.liveRect, point);
+    // 不用 CGRectContainsPoint，避免额外链接 CoreGraphics，手写判断
+    CGRect r = self.liveRect;
+    return point.x >= r.origin.x && point.x <= r.origin.x + r.size.width &&
+           point.y >= r.origin.y && point.y <= r.origin.y + r.size.height;
 }
 @end
 
