@@ -1,6 +1,4 @@
 
-
-
 // ===== qz.m  v57  (2026-12-13)  五页逐页体检（一行日志即落盘，防崩） =====
 // 作用：kuni —— 把 TBPopup 真正拼起来
 //   发现：popup.subviews == 0，但它的 ivar _contentRoot 里其实已经有整套 UI
@@ -19,6 +17,8 @@
 static NSMutableString *gLog = nil;
 static UIView *gPanel = nil;
 static NSMutableArray *gButtons = nil;
+
+static void QZClip(void);
 
 static void QZAdd(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
