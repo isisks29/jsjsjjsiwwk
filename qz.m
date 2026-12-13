@@ -1,11 +1,14 @@
-// ===== qz.m  v56  (2026-12-13)  排查触摸命中 + 正确打开合球球 =====
+
+
+
+// ===== qz.m  v57  (2026-12-13)  五页逐页体检（一行日志即落盘，防崩） =====
 // 作用：kuni —— 把 TBPopup 真正拼起来
 //   发现：popup.subviews == 0，但它的 ivar _contentRoot 里其实已经有整套 UI
 //        （_rail 5 个标签按钮 / _mainCol / _pageContainer / _pageVBox ...），
 //        只是 _contentRoot 从来没被 addSubview 到 popup 上。
 //   做法：KVC 取出 contentRoot → 挂上去 → 设 _curPage → rebuildPage
 //   另外：不再用全屏 UIWindow（那会挡住游戏），直接挂到 keyWindow 的固定区域。
-// 首行日志应为：QZ56 ctor
+// 首行日志应为：QZ57 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -23,6 +26,8 @@ static void QZAdd(NSString *fmt, ...) {
     va_end(ap);
     if (!gLog) gLog = [NSMutableString new];
     if (gLog.length < 200000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
+    static int flush = 0;
+    if (++flush % 8 == 0) QZClip();
 }
 static void QZClip(void) { @try { [UIPasteboard generalPasteboard].string = gLog; } @catch (NSException *e) {} }
 
@@ -201,6 +206,48 @@ static void QZRun(void) {
                   (unsigned long)sc.subviews.count, sc.contentSize.height);
         } @catch (NSException *e) { QZAdd(@"命中诊断异常 %@", e); }
 
+        // ★ 逐页体检：每页设 curPage → rebuildPage → 看数据和行数
+        @try {
+            UIScrollView *sc = [popup valueForKey:@"pageContainer"];
+            UIScrollView *pc = sc;
+            for (int pg = 0; pg < 5; pg++) {
+                @autoreleasepool {
+                    @try { [popup setValue:@(pg) forKey:@"curPage"]; } @catch (NSException *e) {}
+                    @try { [(id)popup performSelector:@selector(rebuildPage)]; } @catch (NSException *e) {}
+                    NSArray *cps = nil;
+                    @try { cps = [popup valueForKey:@"currentPageSpecs"]; } @catch (NSException *e) {}
+                    NSUInteger rows = 0, cells = 0;
+                    for (UIView *v in pc.subviews) {
+                        for (UIView *a in v.subviews) {
+                            for (UIView *b in a.subviews) {
+                                if ([b isKindOfClass:[UIStackView class]]) {
+                                    rows++;
+                                    cells += b.subviews.count;
+                                }
+                            }
+                        }
+                    }
+                    QZAdd(@"[PAGE %d] currentPageSpecs=%lu rows=%lu cells=%lu contentH=%.0f",
+                          pg, (unsigned long)cps.count, (unsigned long)rows,
+                          (unsigned long)cells, pc.contentSize.height);
+                    // 第一行里到底有什么
+                    for (UIView *v in pc.subviews) {
+                        for (UIView *a in v.subviews) {
+                            for (UIView *b in a.subviews) {
+                                if ([b isKindOfClass:[UIStackView class]] && b.subviews.count == 0) {
+                                    QZAdd(@"   空行 %@", NSStringFromClass([b class]));
+                                }
+                                break;
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                }
+            }
+            @try { [popup setValue:@0 forKey:@"curPage"]; [(id)popup performSelector:@selector(rebuildPage)]; } @catch (NSException *e) {}
+        } @catch (NSException *e) { QZAdd(@"逐页体检异常 %@", e); }
+
         QZHarvest(@"挂载后");
         QZClip();
 
@@ -218,7 +265,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ56 ctor");
+        QZAdd(@"QZ57 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
