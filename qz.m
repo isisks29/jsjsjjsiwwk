@@ -1,7 +1,9 @@
 
-// ===== qz.m  v61  (2026-12-13) =====
-// kuni：把面板里所有控件的 userInteractionEnabled 打开（它们被设成了 NO）
-// 首行日志应为：QZ61 ctor
+
+
+// ===== qz.m  v62  (2026-12-13) =====
+// kuni：关掉装饰层(_fxView/_secureCanvas)的触摸，只让控件可点
+// 首行日志应为：QZ62 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -135,17 +137,27 @@ static void QZRun(void) {
 
         [pv layoutIfNeeded];
 
-        // ★ 关键：把整棵树的 userInteractionEnabled 全部打开
+        // ★ 只打开 UIControl，其余保持原样；并把装饰层关掉（它们原本是 NO，
+        //    上一版被我全部打开，结果 _fxView 全屏吃掉了所有触摸）
         {
-            int on = 0, total = 0;
+            int on = 0;
             NSMutableArray *st = [NSMutableArray arrayWithObject:pv];
             while (st.count) {
                 UIView *v = st.lastObject; [st removeLastObject];
-                total++;
-                if (!v.userInteractionEnabled) { v.userInteractionEnabled = YES; on++; }
+                if ([v isKindOfClass:[UIControl class]]) { v.userInteractionEnabled = YES; on++; }
                 for (UIView *c in v.subviews) [st addObject:c];
             }
-            QZAdd(@"已打开交互: %d/%d 个视图", on, total);
+            QZAdd(@"控件已可交互: %d 个", on);
+            NSArray *deco = @[@"fxView", @"secureCanvas", @"vignette"];
+            for (NSString *k in deco) {
+                @try {
+                    UIView *d = [popup valueForKey:k];
+                    if ([d isKindOfClass:[UIView class]]) {
+                        d.userInteractionEnabled = NO;
+                        QZAdd(@"关闭装饰层交互: %@", k);
+                    }
+                } @catch (NSException *e) {}
+            }
         }
 
         // ★ 触摸/事件体检
@@ -161,8 +173,12 @@ static void QZRun(void) {
             UISwitch *sw = sws[i];
             CGPoint c = [sw convertPoint:CGPointMake(sw.bounds.size.width/2, sw.bounds.size.height/2) toView:kw];
             UIView *hit = [kw hitTest:c withEvent:nil];
-            QZAdd(@"SW[%lu] on=%d hit=%@ ui=%d", (unsigned long)i, (int)sw.isOn,
-                  hit ? NSStringFromClass([hit class]) : @"nil", (int)sw.userInteractionEnabled);
+            CGPoint inSW = [kw convertPoint:c toView:sw];
+            UIView *hit2 = [sw hitTest:inSW withEvent:nil];
+            QZAdd(@"SW[%lu] on=%d ui=%d 窗口hit=%@ 自身hit=%@", (unsigned long)i, (int)sw.isOn,
+                  (int)sw.userInteractionEnabled,
+                  hit ? NSStringFromClass([hit class]) : @"nil",
+                  hit2 ? NSStringFromClass([hit2 class]) : @"nil");
         }
         QZAdd(@"（本版不再自动切换开关，避免误改设置）");
 
@@ -178,7 +194,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ61 ctor");
+        QZAdd(@"QZ62 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
