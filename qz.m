@@ -1,14 +1,11 @@
-
-
-
-// ===== qz.m  v54  (2026-12-13) =====
+// ===== qz.m  v55  (2026-12-13)  强制可见 + 打开合球球 =====
 // 作用：kuni —— 把 TBPopup 真正拼起来
 //   发现：popup.subviews == 0，但它的 ivar _contentRoot 里其实已经有整套 UI
 //        （_rail 5 个标签按钮 / _mainCol / _pageContainer / _pageVBox ...），
 //        只是 _contentRoot 从来没被 addSubview 到 popup 上。
 //   做法：KVC 取出 contentRoot → 挂上去 → 设 _curPage → rebuildPage
 //   另外：不再用全屏 UIWindow（那会挡住游戏），直接挂到 keyWindow 的固定区域。
-// 首行日志应为：QZ54 ctor
+// 首行日志应为：QZ55 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -44,7 +41,8 @@ static void QZDump(UIView *v, int d, NSMutableString *out) {
     for (int i = 0; i < d; i++) [pad appendString:@" "];
     NSString *ex = @"";
     if ([v isKindOfClass:[UIButton class]]) {
-        ex = [NSString stringWithFormat:@"  [btn] %@", [v valueForKey:@"titleLabel"] ? [(UIButton *)v titleForState:UIControlStateNormal] ?: @"?" : @"?"];
+        ex = [NSString stringWithFormat:@"  [btn] %@",
+              [(UIButton *)v titleForState:UIControlStateNormal] ?: @"?"];
         [gButtons addObject:v];
     } else if ([v isKindOfClass:[UISwitch class]]) {
         ex = [NSString stringWithFormat:@"  [sw] %d", (int)((UISwitch *)v).isOn];
@@ -137,6 +135,40 @@ static void QZRun(void) {
             pv.clipsToBounds = YES;
             [kw addSubview:pv];
             QZAdd(@"已挂到 keyWindow %@", NSStringFromClass([kw class]));
+
+            // ★ 强制可见：contentRoot 原始 alpha 是 0，不点亮就什么都看不见
+            QZAdd(@"alpha before: popup=%.2f root=%.2f",
+                  pv.alpha, root ? root.alpha : -1);
+            pv.hidden = NO;
+            pv.alpha = 1.0;
+            if (root) {
+                root.hidden = NO;
+                root.alpha = 1.0;
+                root.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.92];
+            }
+            [pv layoutIfNeeded];
+            QZAdd(@"alpha after : popup=%.2f root=%.2f",
+                  pv.alpha, root ? root.alpha : -1);
+
+            // 把合球球（JHBasketWindow）也打开
+            @try {
+                Class TBM2 = NSClassFromString(@"TBManager");
+                id mgr = [TBM2 new];
+                [mgr setValue:@1 forKey:@"basketVisible"];
+                SEL bs = NSSelectorFromString(@"basket");
+                if ([mgr respondsToSelector:bs]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+                    id bk = [mgr performSelector:bs];
+#pragma clang diagnostic pop
+                    if ([bk isKindOfClass:[UIView class]]) {
+                        UIView *bv = (UIView *)bk;
+                        bv.hidden = NO; bv.alpha = 1.0;
+                        if (!bv.superview) [kw addSubview:bv];
+                        QZAdd(@"basket 已打开: %@", NSStringFromClass([bv class]));
+                    }
+                }
+            } @catch (NSException *e) { QZAdd(@"basket 异常 %@", e); }
         }
 
         QZHarvest(@"挂载后");
@@ -156,7 +188,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ54 ctor");
+        QZAdd(@"QZ55 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
