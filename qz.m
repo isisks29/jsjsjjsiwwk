@@ -1,12 +1,11 @@
-
-// ===== qz.m  v57  (2026-12-13)  五页逐页体检（一行日志即落盘，防崩） =====
+// ===== qz.m  v58  (2026-12-13)  切到有数据的页(按键/合球) 并测标签点击 =====
 // 作用：kuni —— 把 TBPopup 真正拼起来
 //   发现：popup.subviews == 0，但它的 ivar _contentRoot 里其实已经有整套 UI
 //        （_rail 5 个标签按钮 / _mainCol / _pageContainer / _pageVBox ...），
 //        只是 _contentRoot 从来没被 addSubview 到 popup 上。
 //   做法：KVC 取出 contentRoot → 挂上去 → 设 _curPage → rebuildPage
 //   另外：不再用全屏 UIWindow（那会挡住游戏），直接挂到 keyWindow 的固定区域。
-// 首行日志应为：QZ57 ctor
+// 首行日志应为：QZ58 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -245,7 +244,11 @@ static void QZRun(void) {
                     }
                 }
             }
-            @try { [popup setValue:@0 forKey:@"curPage"]; [(id)popup performSelector:@selector(rebuildPage)]; } @catch (NSException *e) {}
+            // ★ 切到第 2 页（按键管理，currentPageSpecs=3），这里才有真控件
+            @try { [popup setValue:@2 forKey:@"curPage"]; } @catch (NSException *e) {}
+            @try { [(id)popup performSelector:@selector(rebuildPage)]; } @catch (NSException *e) {}
+            @try { [(id)popup performSelector:@selector(applyTabSelection)]; } @catch (NSException *e) {}
+            QZAdd(@"已切到第2页(按键管理)");
         } @catch (NSException *e) { QZAdd(@"逐页体检异常 %@", e); }
 
         QZHarvest(@"挂载后");
@@ -257,6 +260,20 @@ static void QZRun(void) {
                 [gPanel layoutIfNeeded];
                 QZHarvest(@"1.5s 后");
                 QZClip();
+                // 模拟点「合球管理」标签
+                @try {
+                    id pp = gPanel;
+                    NSArray *rail = [pp valueForKey:@"railBtns"];
+                    QZAdd(@"railBtns=%lu", (unsigned long)rail.count);
+                    if (rail.count >= 4) {
+                        UIButton *b = rail[3];
+                        QZAdd(@"点标签: %@", [b titleForState:UIControlStateNormal] ?: @"(容器)");
+                        [b sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        @try { [(id)pp performSelector:@selector(rebuildPage)]; } @catch (NSException *e) {}
+                        QZHarvest(@"点合球管理后");
+                        QZClip();
+                    }
+                } @catch (NSException *e) { QZAdd(@"点标签异常 %@", e); }
             }
         });
     }
@@ -265,7 +282,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ57 ctor");
+        QZAdd(@"QZ58 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
@@ -274,4 +291,4 @@ static void QZInit(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ QZRun(); });
     }
-}
+    }
