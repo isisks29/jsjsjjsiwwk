@@ -1,12 +1,13 @@
 
 
 
-// ===== qz.m  v72  (2026-12-13) =====
+
+// ===== qz.m  v73  (2026-12-13) =====
 // kuni：面板可用 + 可关闭 + 悬浮球入口；日志只留关键行
 //   1) 面板按窗口显示（keyWindow 挂载），2600 层触摸窗口转发点击
 //   2) 点「✕」= 隐藏面板；左上角出现一个小球「A」，点球 = 显示/隐藏面板
 //   3) 日志只输出 [tap]/[tab]/[drag] 和外挂自己的设置键（JH./Beauty./TB./RF./NCG）
-// 首行日志应为：QZ72 ctor
+// 首行日志应为：QZ73 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -66,7 +67,12 @@ static void z_setObj(id self, SEL _cmd, id v, NSString *k) {
 
 // ---------- 显示/隐藏 ----------
 static void QZSetVisible(BOOL on) {
-    if (gPanelWin) gPanelWin.hidden = !on;
+    if (gPanelWin) {
+        gPanelWin.hidden = !on;
+        gPanelWin.frame = on ? CGRectMake(20, 50, 1040, 720)
+                             : CGRectMake(-3000, 50, 1040, 720);   // 移出屏幕，彻底不吃触摸
+    }
+    if (gTouchWin) gTouchWin.hidden = !on;   // 触摸窗口整个关掉，游戏恢复可点
     if (gOverlay)  gOverlay.hidden = !on;
     QZAdd(@"[UI] 面板 %@", on ? @"显示" : @"隐藏");
 }
@@ -147,9 +153,9 @@ static UIControl *QZControlAt(CGPoint pInRoot) {
 @interface QZBall : NSObject
 @end
 @implementation QZBall
-- (void)onTap:(UITapGestureRecognizer *)g {
-    if (!gPanelWin) return;
-    QZSetVisible(gPanelWin.hidden);
+- (void)ballTapped {
+    BOOL show = (gPanelWin == nil) ? YES : gPanelWin.hidden;
+    QZSetVisible(show);
 }
 - (void)onPan:(UIPanGestureRecognizer *)g {
     UIView *v = g.view;
@@ -183,7 +189,7 @@ static void QZMakeBall(UIWindowScene *scene) {
     [b setTitle:@"A" forState:UIControlStateNormal];
     b.titleLabel.font = [UIFont boldSystemFontOfSize:28];
     gBall = [QZBall new];
-    [b addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:gBall action:@selector(onTap:)]];
+    [b addTarget:gBall action:@selector(ballTapped) forControlEvents:UIControlEventTouchUpInside];
     [b addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:gBall action:@selector(onPan:)]];
     vc.view = b;
     gBallWin.rootViewController = vc;
@@ -259,14 +265,14 @@ static void QZRun(void) {
         }
 
         QZMakeBall(scene);
-        QZAdd(@"QZ72 就绪：面板已显示，点左上角 A 球可开关面板");
+        QZAdd(@"QZ73 就绪");
     }
 }
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ72 ctor");
+        QZAdd(@"QZ73 ctor");
         Class UD = [NSUserDefaults class];
         Method mSet = class_getInstanceMethod(UD, @selector(setObject:forKey:));
         if (mSet) { o_setObj = method_getImplementation(mSet);
