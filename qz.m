@@ -1,9 +1,11 @@
 
 
 
-// ===== qz.m  v59  (2026-12-13) =====
-// kuni：把 TBPopup 挂出来，直接停在「按键管理」页，只输出控件清单（去掉噪音）
-// 首行日志应为：QZ59 ctor
+
+
+// ===== qz.m  v60  (2026-12-13) =====
+// kuni：验证"点不动"到底是触摸没送到，还是事件没接上
+// 首行日志应为：QZ60 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -136,6 +138,32 @@ static void QZRun(void) {
         } @catch (NSException *e) { QZAdd(@"basket 异常 %@", e); }
 
         [pv layoutIfNeeded];
+
+        // ★ 触摸/事件体检
+        NSMutableArray *sws = [NSMutableArray array];
+        NSMutableArray *stack = [NSMutableArray arrayWithObject:pv];
+        while (stack.count) {
+            UIView *v = stack.lastObject; [stack removeLastObject];
+            if ([v isKindOfClass:[UISwitch class]]) [sws addObject:v];
+            for (UIView *c in v.subviews) [stack addObject:c];
+        }
+        QZAdd(@"找到 UISwitch %lu 个", (unsigned long)sws.count);
+        for (NSUInteger i = 0; i < sws.count && i < 8; i++) {
+            UISwitch *sw = sws[i];
+            CGPoint c = [sw convertPoint:CGPointMake(sw.bounds.size.width/2, sw.bounds.size.height/2) toView:kw];
+            UIView *hit = [kw hitTest:c withEvent:nil];
+            QZAdd(@"SW[%lu] on=%d hit=%@ ui=%d", (unsigned long)i, (int)sw.isOn,
+                  hit ? NSStringFromClass([hit class]) : @"nil", (int)sw.userInteractionEnabled);
+        }
+        // 程序化触发第 3 个开关（点房），看它接不接事件
+        if (sws.count > 2) {
+            UISwitch *sw = sws[2];
+            BOOL old = sw.isOn;
+            [sw setOn:!old animated:NO];
+            [sw sendActionsForControlEvents:UIControlEventValueChanged];
+            QZAdd(@"已程序化切换 SW[2]: %d -> %d", (int)old, (int)sw.isOn);
+        }
+
         QZDumpAll(@"按键管理页");
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
@@ -148,7 +176,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ59 ctor");
+        QZAdd(@"QZ60 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
