@@ -1,11 +1,7 @@
 
-
-
-
-
-// ===== qz.m  v60  (2026-12-13) =====
-// kuni：验证"点不动"到底是触摸没送到，还是事件没接上
-// 首行日志应为：QZ60 ctor
+// ===== qz.m  v61  (2026-12-13) =====
+// kuni：把面板里所有控件的 userInteractionEnabled 打开（它们被设成了 NO）
+// 首行日志应为：QZ61 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -139,6 +135,19 @@ static void QZRun(void) {
 
         [pv layoutIfNeeded];
 
+        // ★ 关键：把整棵树的 userInteractionEnabled 全部打开
+        {
+            int on = 0, total = 0;
+            NSMutableArray *st = [NSMutableArray arrayWithObject:pv];
+            while (st.count) {
+                UIView *v = st.lastObject; [st removeLastObject];
+                total++;
+                if (!v.userInteractionEnabled) { v.userInteractionEnabled = YES; on++; }
+                for (UIView *c in v.subviews) [st addObject:c];
+            }
+            QZAdd(@"已打开交互: %d/%d 个视图", on, total);
+        }
+
         // ★ 触摸/事件体检
         NSMutableArray *sws = [NSMutableArray array];
         NSMutableArray *stack = [NSMutableArray arrayWithObject:pv];
@@ -155,14 +164,7 @@ static void QZRun(void) {
             QZAdd(@"SW[%lu] on=%d hit=%@ ui=%d", (unsigned long)i, (int)sw.isOn,
                   hit ? NSStringFromClass([hit class]) : @"nil", (int)sw.userInteractionEnabled);
         }
-        // 程序化触发第 3 个开关（点房），看它接不接事件
-        if (sws.count > 2) {
-            UISwitch *sw = sws[2];
-            BOOL old = sw.isOn;
-            [sw setOn:!old animated:NO];
-            [sw sendActionsForControlEvents:UIControlEventValueChanged];
-            QZAdd(@"已程序化切换 SW[2]: %d -> %d", (int)old, (int)sw.isOn);
-        }
+        QZAdd(@"（本版不再自动切换开关，避免误改设置）");
 
         QZDumpAll(@"按键管理页");
 
@@ -176,7 +178,7 @@ static void QZRun(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ60 ctor");
+        QZAdd(@"QZ61 ctor");
         Class ac = NSClassFromString(@"AuthCore");
         if (ac) {
             Method m = class_getClassMethod(ac, @selector(isFeatureEnabled:));
