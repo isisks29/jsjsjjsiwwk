@@ -1,4 +1,4 @@
-// ===== qz.m  v87  (2026-12-19)  AUG.dylib · 选对「验证」那个 action =====
+// ===== qz.m  v88  (2026-12-19)  AUG.dylib · 自动点验证 + 自动关失败弹窗 + 读 placeholder =====
 // v82 的结果：只看到 "QZ82 ctor"，一条 [VERIFY] 都没有 → SecKeyVerifySignature
 //            在"还没输入卡密"的时候根本没被调用。
 // 所以这一版把整条链一次抓完：
@@ -9,7 +9,7 @@
 //   5. 钥匙串全部条目（dlopen Security，不改链接参数）
 //   6. NSUserDefaults 里授权相关键
 // 编译：-framework Foundation -framework UIKit -framework Security
-// 首行日志应为：QZ87 ctor
+// 首行日志应为：QZ88 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -177,9 +177,42 @@ static void QZFindInView(UIView *v, UITextField **tf, UIButton **btn, NSString *
 static int gProbeIdx = 0;
 static NSArray *gCands = nil;
 
+static UIAlertAction *QZAction(UIAlertController *a, NSString *contains, NSString *not) {
+    NSArray *acts = nil;
+    @try { acts = [a valueForKey:@"actions"]; } @catch (NSException *e) {}
+    for (id act in acts) {
+        NSString *t = nil;
+        @try { t = [act title]; } @catch (NSException *e) {}
+        if (![t isKindOfClass:[NSString class]]) continue;
+        if (contains && ![t containsString:contains]) continue;
+        if (not && [t containsString:not]) continue;
+        return act;
+    }
+    return nil;
+}
+
+static void QZFire(UIAlertAction *act) {
+    if (!act) return;
+    id h = nil;
+    @try { h = [act valueForKey:@"handler"]; } @catch (NSException *e) {}
+    if (h) { @try { ((void (^)(id))h)(act); } @catch (NSException *e) {} }
+}
+
 static void QZProbeOnce(void) {
     UIAlertController *a = gLastAlert;
     if (!a || !a.view.window) return;
+    NSString *title = a.title ?: @"";
+
+    // 1) 失败提示 → 点掉它，让"请输入卡密"弹窗回来
+    if ([title containsString:@"失败"] || [title containsString:@"无效"] || [title containsString:@"错误"]) {
+        UIAlertAction *ok = QZAction(a, nil, nil);
+        QZAdd(@"[PROBE] 关掉「%@」", title);
+        QZFire(ok);
+        return;
+    }
+    // 2) 授权验证弹窗 → 填候选
+    if (![title containsString:@"授权"] && ![title containsString:@"卡密"]) return;
+
     if (!gCands) {
         gCands = @[@"11111111", @"AAAAAAAA", @"12345678", @"1234567890", @"aaaaaaaa",
                    @"AAAA-AAAA-AAAA-AAAA", @"A1B2C3D4", @"00000000", @"88888888", @"66666666",
@@ -188,33 +221,20 @@ static void QZProbeOnce(void) {
         QZAdd(@"=== 自动尝试卡密格式 (共 %lu 个) ===", (unsigned long)gCands.count);
     }
     if (gProbeIdx >= (int)gCands.count) return;
-    NSString *cand = gCands[gProbeIdx++];
+
     UITextField *tf = nil; UIButton *btn = nil;
     QZFindInView(a.view, &tf, &btn, @"");
     if (!tf) { QZAdd(@"[PROBE] 找不到输入框"); return; }
-    tf.text = cand;
+    if (gProbeIdx == 0) QZAdd(@"[PROBE] placeholder=%@ len=%lu", tf.placeholder ?: @"(nil)",
+                              (unsigned long)(tf.text ? tf.text.length : 0));
 
-    // 只点标题里带「验证」的那个 action（另一个是「复制绑定」，点错没意义）
-    NSArray *acts = nil;
-    @try { acts = [a valueForKey:@"actions"]; } @catch (NSException *e) {}
-    id verifyAct = nil;
-    for (id act in acts) {
-        NSString *t = nil;
-        @try { t = [act title]; } @catch (NSException *e) {}
-        if ([t isKindOfClass:[NSString class]] && [t containsString:@"验证"] && ![t containsString:@"复制"])
-            verifyAct = act;
-    }
-    if (!verifyAct) { QZAdd(@"[PROBE] 没找到「验证」action (共 %lu 个)", (unsigned long)acts.count); return; }
-    NSString *vt = nil;
-    @try { vt = [verifyAct title]; } @catch (NSException *e) {}
+    NSString *cand = gCands[gProbeIdx++];
+    tf.text = cand;
+    UIAlertAction *v = QZAction(a, @"验证", @"复制");
+    if (!v) { QZAdd(@"[PROBE] 没找到「验证」action"); return; }
+    NSString *vt = nil; @try { vt = [v title]; } @catch (NSException *e) {}
     QZAdd(@"[PROBE] #%d '%@' 点「%@」", gProbeIdx, cand, vt ?: @"?");
-    id handler = nil;
-    @try { handler = [verifyAct valueForKey:@"handler"]; } @catch (NSException *e) {}
-    if (handler) {
-        @try { ((void (^)(id))handler)(verifyAct); } @catch (NSException *e) { QZAdd(@"[PROBE] handler 异常 %@", e); }
-    } else if (btn) {
-        [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
-    }
+    QZFire(v);
 }
 
 #pragma mark - 4. 钥匙串 / 默认值
@@ -273,7 +293,7 @@ static void QZDumpDefaults(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ87 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
+        QZAdd(@"QZ88 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
 
         // HTTP/socket 采集已关闭（本地验证，用不上，还撑长日志）
         Method a = class_getClassMethod(NSClassFromString(@"UIAlertController"),
@@ -282,8 +302,8 @@ static void QZInit(void) {
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ @autoreleasepool { QZDumpDefaults(); QZDumpKeychain(); } });
-        for (int i = 0; i < 40; i++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((6 + i * 2) * NSEC_PER_SEC)),
+        for (int i = 0; i < 100; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((5 + i * 1.5) * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ @autoreleasepool { QZProbeOnce(); } });
         }
 
