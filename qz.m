@@ -1,129 +1,66 @@
-// ===== qz.m  v80  (2026-12-13) =====
-// 一次抓全：把 kuni 里"功能逻辑相关"的类的每一次方法调用都记录下来
-//   目标类：NCFSpec / NCFCtrl / NCFResolver / JHOffsetLoader /
-//           JHRecipeLoader / JHMemoryRecipes / JHMemoryBridge
-// 手法：把这些类的方法 IMP 全换成 _objc_msgForward，在 forwardInvocation: 里
-//       打印 selector + 参数 + 返回值，然后临时换回原 IMP 真正执行。
-// 首行日志应为：QZ80 ctor
+// ===== qz.m  v82  (2026-12-18)  AUG.dylib 卡密验证 =====
+// 静态分析结论：
+//   · AUG.dylib 与 qxt 同一套保护：类名 _0x1E6B7A93 / _0xD4E9A3C7 / _0x6D1C8F45，
+//     __text 里 361649 组 movz+movk 随机常量 —— 控制流平坦化（CFF）
+//   · 卡密是 **ECDSA P-256 签名**：它导入 SecKeyCreateWithData / SecKeyVerifySignature
+//     / kSecKeyAlgorithmECDSASignatureMessageX962SHA256（公钥在客户端，私钥在服务器）
+//   · 全二进制只有 **一处** 调用 SecKeyVerifySignature：0xf4044
+//         bl  SecKeyVerifySignature
+//         strb w0, [x19, #0xcf]     ← 验签结果（0/1）存到这里
+//     也就是说：把这次调用的返回值变成 1，授权就通过了。
+//
+// 做法：__DATA,__interpose 把 SecKeyVerifySignature 换掉，恒返回 true。
+//       **只改符号绑定，不碰代码页**，不会触发代码签名/完整性校验。
+//
+// 编译（注意要加 -framework Security）：
+//   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -O0 -g0 -mios-version-min=13.0 \
+//     -framework Foundation -framework UIKit -framework Security -fobjc-arc -o qz.dylib qz.m
+// 首行日志应为：QZ82 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <objc/runtime.h>
+#import <Security/Security.h>
 #import <dispatch/dispatch.h>
 
-extern void _objc_msgForward(void);
-
 static NSMutableString *gLog = nil;
-static NSMutableDictionary *gOrig = nil;   // "cls|sel" -> NSValue(IMP)
-
 static void QZClip(void);
 static void QZAdd(NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     if (!gLog) gLog = [NSMutableString new];
-    if (gLog.length < 500000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
+    [gLog appendString:s]; [gLog appendString:@"\n"];
     QZClip();
 }
 static void QZClip(void) { @try { [UIPasteboard generalPasteboard].string = gLog; } @catch (NSException *e) {} }
 
-static NSString *QZKey(Class c, SEL s) {
-    return [NSString stringWithFormat:@"%s|%s", class_getName(c), sel_getName(s)];
+static int gCalls = 0;
+
+// 恒返回 YES
+static BOOL z_verifySignature(SecKeyRef key, SecKeyAlgorithm alg,
+                              CFDataRef signedData, CFDataRef signature,
+                              CFErrorRef *error) {
+    gCalls++;
+    QZAdd(@"[VERIFY] #%d alg=%@ data=%luB sig=%luB -> YES",
+          gCalls,
+          alg ? (__bridge NSString *)alg : @"(nil)",
+          (unsigned long)(signedData ? CFDataGetLength(signedData) : 0),
+          (unsigned long)(signature ? CFDataGetLength(signature) : 0));
+    if (error) *error = NULL;
+    return YES;
 }
 
-// 安全的参数打印（只处理对象类型，其余跳过）
-static NSString *QZArgs(NSInvocation *inv) {
-    NSMethodSignature *sig = inv.methodSignature;
-    NSUInteger n = sig.numberOfArguments;
-    NSMutableString *s = [NSMutableString string];
-    for (NSUInteger i = 2; i < n; i++) {
-        const char *t = [sig getArgumentTypeAtIndex:i];
-        if (t && t[0] == '@') {
-            __unsafe_unretained id arg = nil;
-            @try { [inv getArgument:&arg atIndex:i]; } @catch (NSException *e) { continue; }
-            if (arg) [s appendFormat:@" %@", [arg description]];
-        } else if (t && (t[0] == 'i' || t[0] == 'q' || t[0] == 'I' || t[0] == 'Q' || t[0] == 'B')) {
-            long long v = 0;
-            @try { [inv getArgument:&v atIndex:i]; } @catch (NSException *e) { continue; }
-            [s appendFormat:@" %lld", v];
-        }
-    }
-    return s;
-}
+#define QZ_INTERPOSE(repl, orig) \
+    __attribute__((used)) static struct { const void *r; const void *o; } \
+    _qz_ip_##orig __attribute__((section("__DATA,__interpose"))) = \
+        { (const void *)(unsigned long)&repl, (const void *)(unsigned long)&orig };
 
-static void z_forward(id self, SEL _cmd, NSInvocation *inv) {
-    Class cls = object_getClass(self);
-    SEL sel = inv.selector;
-    NSString *key = QZKey(cls, sel);
-    IMP orig = NULL;
-    @try { orig = (IMP)[gOrig[key] pointerValue]; } @catch (NSException *e) {}
-
-    QZAdd(@"[CALL] %s %@%@", class_getName(cls), NSStringFromSelector(sel), QZArgs(inv));
-
-    if (!orig) { return; }
-    Method m = class_getInstanceMethod(cls, sel);
-    if (m) method_setImplementation(m, orig);
-    @try { [inv invoke]; } @catch (NSException *e) { QZAdd(@"   !! 异常 %@", e); }
-    if (m) method_setImplementation(m, (IMP)_objc_msgForward);
-
-    // 返回值
-    const char *rt = inv.methodSignature.methodReturnType;
-    if (rt && rt[0] == '@') {
-        __unsafe_unretained id r = nil;
-        @try { [inv getReturnValue:&r]; } @catch (NSException *e) {}
-        if (r) QZAdd(@"   -> %@", [r description]);
-    } else if (rt && rt[0] == 'B') {
-        BOOL b = 0; @try { [inv getReturnValue:&b]; } @catch (NSException *e) {}
-        QZAdd(@"   -> %d", (int)b);
-    } else if (rt && (rt[0] == 'q' || rt[0] == 'i')) {
-        long long v = 0; @try { [inv getReturnValue:&v]; } @catch (NSException *e) {}
-        QZAdd(@"   -> %lld", v);
-    }
-}
-
-static void QZHookClass(const char *name) {
-    Class c = NSClassFromString([NSString stringWithUTF8String:name]);
-    if (!c) { QZAdd(@"!! 没有类 %s", name); return; }
-    unsigned int n = 0;
-    Method *ms = class_copyMethodList(c, &n);
-    int hooked = 0;
-    for (unsigned int i = 0; i < n; i++) {
-        SEL sel = method_getName(ms[i]);
-        IMP old = method_getImplementation(ms[i]);
-        if (old == (IMP)_objc_msgForward) continue;
-        gOrig[QZKey(c, sel)] = [NSValue valueWithPointer:old];
-        method_setImplementation(ms[i], (IMP)_objc_msgForward);
-        hooked++;
-    }
-    free(ms);
-    class_replaceMethod(c, @selector(forwardInvocation:), (IMP)z_forward, "v@:@");
-    QZAdd(@"hook %s : %d 个方法", name, hooked);
-}
-
-static void QZDumpFile(NSString *name) {
-    NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:[@"Documents/" stringByAppendingString:name]];
-    NSData *d = [NSData dataWithContentsOfFile:p];
-    if (!d.length) { QZAdd(@"=== %@: 无 ===", name); return; }
-    NSUInteger n = MIN(d.length, 4000);
-    NSData *sub = [d subdataWithRange:NSMakeRange(d.length - n, n)];
-    NSString *s = [[NSString alloc] initWithData:sub encoding:NSUTF8StringEncoding];
-    QZAdd(@"=== %@ ===\n%@", name, s ?: @"(bin)");
-}
+QZ_INTERPOSE(z_verifySignature, SecKeyVerifySignature)
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ80 ctor");
-        gOrig = [NSMutableDictionary dictionary];
-        const char *names[] = {"NCFSpec", "NCFCtrl", "NCFResolver",
-                               "JHOffsetLoader", "JHRecipeLoader",
-                               "JHMemoryRecipes", "JHMemoryBridge"};
-        for (int i = 0; i < 7; i++) QZHookClass(names[i]);
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            @autoreleasepool { QZDumpFile(@"ncg.log"); QZDumpFile(@"rpc_diag.log"); }
-        });
+        QZAdd(@"QZ82 ctor  (SecKeyVerifySignature -> always YES)");
     }
 }
