@@ -1,4 +1,4 @@
-// ===== qz.m  v86  (2026-12-19)  AUG.dylib · 自动试格式（改用 action handler 触发） =====
+// ===== qz.m  v87  (2026-12-19)  AUG.dylib · 选对「验证」那个 action =====
 // v82 的结果：只看到 "QZ82 ctor"，一条 [VERIFY] 都没有 → SecKeyVerifySignature
 //            在"还没输入卡密"的时候根本没被调用。
 // 所以这一版把整条链一次抓完：
@@ -9,7 +9,7 @@
 //   5. 钥匙串全部条目（dlopen Security，不改链接参数）
 //   6. NSUserDefaults 里授权相关键
 // 编译：-framework Foundation -framework UIKit -framework Security
-// 首行日志应为：QZ86 ctor
+// 首行日志应为：QZ87 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -194,16 +194,24 @@ static void QZProbeOnce(void) {
     if (!tf) { QZAdd(@"[PROBE] 找不到输入框"); return; }
     tf.text = cand;
 
-    // 优先用 UIAlertAction 的 handler 块；拿不到再退回按钮
+    // 只点标题里带「验证」的那个 action（另一个是「复制绑定」，点错没意义）
     NSArray *acts = nil;
     @try { acts = [a valueForKey:@"actions"]; } @catch (NSException *e) {}
-    id handler = nil;
+    id verifyAct = nil;
     for (id act in acts) {
-        @try { id h = [act valueForKey:@"handler"]; if (h) handler = h; } @catch (NSException *e) {}
+        NSString *t = nil;
+        @try { t = [act title]; } @catch (NSException *e) {}
+        if ([t isKindOfClass:[NSString class]] && [t containsString:@"验证"] && ![t containsString:@"复制"])
+            verifyAct = act;
     }
-    QZAdd(@"[PROBE] #%d '%@' handler=%@", gProbeIdx, cand, handler ? @"y" : @"n");
+    if (!verifyAct) { QZAdd(@"[PROBE] 没找到「验证」action (共 %lu 个)", (unsigned long)acts.count); return; }
+    NSString *vt = nil;
+    @try { vt = [verifyAct title]; } @catch (NSException *e) {}
+    QZAdd(@"[PROBE] #%d '%@' 点「%@」", gProbeIdx, cand, vt ?: @"?");
+    id handler = nil;
+    @try { handler = [verifyAct valueForKey:@"handler"]; } @catch (NSException *e) {}
     if (handler) {
-        @try { ((void (^)(id))handler)([acts lastObject]); } @catch (NSException *e) { QZAdd(@"[PROBE] handler 异常 %@", e); }
+        @try { ((void (^)(id))handler)(verifyAct); } @catch (NSException *e) { QZAdd(@"[PROBE] handler 异常 %@", e); }
     } else if (btn) {
         [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
     }
@@ -265,7 +273,7 @@ static void QZDumpDefaults(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ86 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
+        QZAdd(@"QZ87 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
 
         // HTTP/socket 采集已关闭（本地验证，用不上，还撑长日志）
         Method a = class_getClassMethod(NSClassFromString(@"UIAlertController"),
