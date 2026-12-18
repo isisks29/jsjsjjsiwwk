@@ -1,4 +1,4 @@
-// ===== qz.m  v85  (2026-12-19)  AUG.dylib · 自动试卡密格式 =====
+// ===== qz.m  v86  (2026-12-19)  AUG.dylib · 自动试格式（改用 action handler 触发） =====
 // v82 的结果：只看到 "QZ82 ctor"，一条 [VERIFY] 都没有 → SecKeyVerifySignature
 //            在"还没输入卡密"的时候根本没被调用。
 // 所以这一版把整条链一次抓完：
@@ -9,7 +9,7 @@
 //   5. 钥匙串全部条目（dlopen Security，不改链接参数）
 //   6. NSUserDefaults 里授权相关键
 // 编译：-framework Foundation -framework UIKit -framework Security
-// 首行日志应为：QZ85 ctor
+// 首行日志应为：QZ86 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -96,7 +96,7 @@ static void QZSockLog(const char *dir, int fd, const void *buf, size_t n) {
     NSMutableString *h = [NSMutableString string];
     for (size_t i = 0; i < keep; i++) [h appendFormat:@"%02x", p[i]];
     NSString *txt = [[NSString alloc] initWithBytes:p length:keep encoding:NSUTF8StringEncoding];
-    QZAdd(@"[%s fd=%d len=%zu] %@\n   hex: %@", dir, fd, n, txt ?: @"(bin)", h);
+    (void)dir; (void)fd; (void)txt; (void)h;
 }
 
 static ssize_t z_recv(int fd, void *buf, size_t len, int flags) {
@@ -139,22 +139,16 @@ static id z_dtH(id self, SEL _cmd, NSURLRequest *req, void (^h)(NSData *, NSURLR
         NSString *b = [[NSString alloc] initWithData:req.HTTPBody encoding:NSUTF8StringEncoding];
         body = b ?: [NSString stringWithFormat:@"(bin %lu)", (unsigned long)req.HTTPBody.length];
     }
-    QZAdd(@"[HTTP] %@ %@ %@", req.HTTPMethod, req.URL.absoluteString,
-          body.length > 400 ? [body substringToIndex:400] : body);
+    (void)body;
     void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
-        if (d.length) {
-            NSString *s = [[NSString alloc] initWithData:[d subdataWithRange:NSMakeRange(0, MIN(d.length, 800))]
-                                                encoding:NSUTF8StringEncoding];
-            QZAdd(@"[RESP] %@ -> %@", r.URL.absoluteString, s ?: @"(bin)");
-        }
+        (void)d;
         if (e) QZAdd(@"[ERR] %@", e.localizedDescription);
         if (h) h(d, r, e);
     };
     return ((id (*)(id, SEL, NSURLRequest *, id))o_dtH)(self, _cmd, req, wrap);
 }
 static id z_dt(id self, SEL _cmd, NSURLRequest *req) {
-    QZAdd(@"[HTTP-T] %@ %@", req.HTTPMethod, req.URL.absoluteString);
-    return ((id (*)(id, SEL, NSURLRequest *))o_dt)(self, _cmd, req);
+    (void)req; return nil;
 }
 
 #pragma mark - 3. 弹窗
@@ -196,11 +190,23 @@ static void QZProbeOnce(void) {
     if (gProbeIdx >= (int)gCands.count) return;
     NSString *cand = gCands[gProbeIdx++];
     UITextField *tf = nil; UIButton *btn = nil;
-    QZFindInView(a.view, &tf, &btn, @"验证");
-    if (!tf || !btn) { QZAdd(@"[PROBE] 找不到输入框/按钮 tf=%d btn=%d", tf != nil, btn != nil); return; }
+    QZFindInView(a.view, &tf, &btn, @"");
+    if (!tf) { QZAdd(@"[PROBE] 找不到输入框"); return; }
     tf.text = cand;
-    QZAdd(@"[PROBE] #%d 输入 '%@' 并点验证", gProbeIdx, cand);
-    [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+
+    // 优先用 UIAlertAction 的 handler 块；拿不到再退回按钮
+    NSArray *acts = nil;
+    @try { acts = [a valueForKey:@"actions"]; } @catch (NSException *e) {}
+    id handler = nil;
+    for (id act in acts) {
+        @try { id h = [act valueForKey:@"handler"]; if (h) handler = h; } @catch (NSException *e) {}
+    }
+    QZAdd(@"[PROBE] #%d '%@' handler=%@", gProbeIdx, cand, handler ? @"y" : @"n");
+    if (handler) {
+        @try { ((void (^)(id))handler)([acts lastObject]); } @catch (NSException *e) { QZAdd(@"[PROBE] handler 异常 %@", e); }
+    } else if (btn) {
+        [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+    }
 }
 
 #pragma mark - 4. 钥匙串 / 默认值
@@ -259,13 +265,9 @@ static void QZDumpDefaults(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ85 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
+        QZAdd(@"QZ86 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
 
-        Method m = class_getInstanceMethod(NSClassFromString(@"NSURLSession"),
-                                           @selector(dataTaskWithRequest:completionHandler:));
-        if (m) { o_dtH = method_getImplementation(m); method_setImplementation(m, (IMP)z_dtH); }
-        Method m2 = class_getInstanceMethod(NSClassFromString(@"NSURLSession"), @selector(dataTaskWithRequest:));
-        if (m2) { o_dt = method_getImplementation(m2); method_setImplementation(m2, (IMP)z_dt); }
+        // HTTP/socket 采集已关闭（本地验证，用不上，还撑长日志）
         Method a = class_getClassMethod(NSClassFromString(@"UIAlertController"),
                                         @selector(alertControllerWithTitle:message:preferredStyle:));
         if (a) { o_alert = method_getImplementation(a); method_setImplementation(a, (IMP)z_alert); }
