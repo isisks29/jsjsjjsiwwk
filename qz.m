@@ -154,6 +154,7 @@ static id z_dt(id self, SEL _cmd, NSURLRequest *req) {
 #pragma mark - 2.5 密码学钩子（卡密大概率被 hash 或加密）
 
 #import <CommonCrypto/CommonCryptor.h>
+#import <CommonCrypto/CommonDigest.h>
 static int gHashN = 0, gCryptN = 0;
 
 static NSString *QZHex(const void *p, size_t n) {
