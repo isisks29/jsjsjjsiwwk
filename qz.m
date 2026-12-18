@@ -1,4 +1,4 @@
-// ===== qz.m  v84  (2026-12-19)  AUG.dylib 授权流程 · 加 socket 抓包 =====
+// ===== qz.m  v85  (2026-12-19)  AUG.dylib · 自动试卡密格式 =====
 // v82 的结果：只看到 "QZ82 ctor"，一条 [VERIFY] 都没有 → SecKeyVerifySignature
 //            在"还没输入卡密"的时候根本没被调用。
 // 所以这一版把整条链一次抓完：
@@ -9,7 +9,7 @@
 //   5. 钥匙串全部条目（dlopen Security，不改链接参数）
 //   6. NSUserDefaults 里授权相关键
 // 编译：-framework Foundation -framework UIKit -framework Security
-// 首行日志应为：QZ84 ctor
+// 首行日志应为：QZ85 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -160,9 +160,47 @@ static id z_dt(id self, SEL _cmd, NSURLRequest *req) {
 #pragma mark - 3. 弹窗
 
 static IMP o_alert;
+static __weak UIAlertController *gLastAlert = nil;
 static id z_alert(id self, SEL _cmd, NSString *t, NSString *m, NSInteger st) {
     QZAdd(@"[ALERT] %@ | %@  BT: %@", t, m, QZBT());
-    return ((id (*)(id, SEL, NSString *, NSString *, NSInteger))o_alert)(self, _cmd, t, m, st);
+    id r = ((id (*)(id, SEL, NSString *, NSString *, NSInteger))o_alert)(self, _cmd, t, m, st);
+    if ([r isKindOfClass:[UIAlertController class]]) gLastAlert = (UIAlertController *)r;
+    return r;
+}
+
+// 在弹窗的视图树里找 UITextField 和 UIButton
+static void QZFindInView(UIView *v, UITextField **tf, UIButton **btn, NSString *btnTitle) {
+    if (!v) return;
+    if (!*tf && [v isKindOfClass:[UITextField class]]) *tf = (UITextField *)v;
+    if (!*btn && [v isKindOfClass:[UIButton class]]) {
+        UIButton *b = (UIButton *)v;
+        NSString *t = [b titleForState:UIControlStateNormal];
+        if (t.length && [t containsString:btnTitle]) *btn = b;
+    }
+    for (UIView *c in v.subviews) QZFindInView(c, tf, btn, btnTitle);
+}
+
+static int gProbeIdx = 0;
+static NSArray *gCands = nil;
+
+static void QZProbeOnce(void) {
+    UIAlertController *a = gLastAlert;
+    if (!a || !a.view.window) return;
+    if (!gCands) {
+        gCands = @[@"11111111", @"AAAAAAAA", @"12345678", @"1234567890", @"aaaaaaaa",
+                   @"AAAA-AAAA-AAAA-AAAA", @"A1B2C3D4", @"00000000", @"88888888", @"66666666",
+                   @"1234567890123456", @"AAAAAAAAAAAAAAAA", @"1", @"12", @"123", @"1234",
+                   @"12345", @"123456", @"1234567", @"A1B2C3D4E5F6G7H8"];
+        QZAdd(@"=== 自动尝试卡密格式 (共 %lu 个) ===", (unsigned long)gCands.count);
+    }
+    if (gProbeIdx >= (int)gCands.count) return;
+    NSString *cand = gCands[gProbeIdx++];
+    UITextField *tf = nil; UIButton *btn = nil;
+    QZFindInView(a.view, &tf, &btn, @"验证");
+    if (!tf || !btn) { QZAdd(@"[PROBE] 找不到输入框/按钮 tf=%d btn=%d", tf != nil, btn != nil); return; }
+    tf.text = cand;
+    QZAdd(@"[PROBE] #%d 输入 '%@' 并点验证", gProbeIdx, cand);
+    [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
 }
 
 #pragma mark - 4. 钥匙串 / 默认值
@@ -221,7 +259,7 @@ static void QZDumpDefaults(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ84 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
+        QZAdd(@"QZ85 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
 
         Method m = class_getInstanceMethod(NSClassFromString(@"NSURLSession"),
                                            @selector(dataTaskWithRequest:completionHandler:));
@@ -234,6 +272,11 @@ static void QZInit(void) {
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ @autoreleasepool { QZDumpDefaults(); QZDumpKeychain(); } });
+        for (int i = 0; i < 40; i++) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((6 + i * 2) * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{ @autoreleasepool { QZProbeOnce(); } });
+        }
+
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ @autoreleasepool { QZDumpDefaults(); QZDumpKeychain(); QZClip(); } });
     }
