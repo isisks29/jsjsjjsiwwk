@@ -1,27 +1,26 @@
-// ===== qz.m  v82  (2026-12-18)  AUG.dylib 卡密验证 =====
-// 静态分析结论：
-//   · AUG.dylib 与 qxt 同一套保护：类名 _0x1E6B7A93 / _0xD4E9A3C7 / _0x6D1C8F45，
-//     __text 里 361649 组 movz+movk 随机常量 —— 控制流平坦化（CFF）
-//   · 卡密是 **ECDSA P-256 签名**：它导入 SecKeyCreateWithData / SecKeyVerifySignature
-//     / kSecKeyAlgorithmECDSASignatureMessageX962SHA256（公钥在客户端，私钥在服务器）
-//   · 全二进制只有 **一处** 调用 SecKeyVerifySignature：0xf4044
-//         bl  SecKeyVerifySignature
-//         strb w0, [x19, #0xcf]     ← 验签结果（0/1）存到这里
-//     也就是说：把这次调用的返回值变成 1，授权就通过了。
-//
-// 做法：__DATA,__interpose 把 SecKeyVerifySignature 换掉，恒返回 true。
-//       **只改符号绑定，不碰代码页**，不会触发代码签名/完整性校验。
-//
-// 编译（注意要加 -framework Security）：
-//   xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -O0 -g0 -mios-version-min=13.0 \
-//     -framework Foundation -framework UIKit -framework Security -fobjc-arc -o qz.dylib qz.m
-// 首行日志应为：QZ82 ctor
+// ===== qz.m  v83  (2026-12-18)  AUG.dylib 授权流程 · 一次抓全 =====
+// v82 的结果：只看到 "QZ82 ctor"，一条 [VERIFY] 都没有 → SecKeyVerifySignature
+//            在"还没输入卡密"的时候根本没被调用。
+// 所以这一版把整条链一次抓完：
+//   1. SecKeyVerifySignature / SecKeyCreateWithData  interpose（调用即记录）
+//   2. 所有 NSURLSession 请求 + 响应正文（授权接口）
+//   3. NSJSONSerialization 解析结果
+//   4. 每个 UIAlertController 的标题/正文 + AUG 偏移调用栈
+//   5. 钥匙串全部条目（dlopen Security，不改链接参数）
+//   6. NSUserDefaults 里授权相关键
+// 编译：-framework Foundation -framework UIKit -framework Security
+// 首行日志应为：QZ83 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <Security/Security.h>
+#import <objc/runtime.h>
+#import <mach-o/dyld.h>
+#import <dlfcn.h>
+#import <string.h>
 #import <dispatch/dispatch.h>
+#import <UIKit/UIPasteboard.h>
 
 static NSMutableString *gLog = nil;
 static void QZClip(void);
@@ -30,37 +29,155 @@ static void QZAdd(NSString *fmt, ...) {
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     if (!gLog) gLog = [NSMutableString new];
-    [gLog appendString:s]; [gLog appendString:@"\n"];
+    if (gLog.length < 400000) { [gLog appendString:s]; [gLog appendString:@"\n"]; }
     QZClip();
 }
 static void QZClip(void) { @try { [UIPasteboard generalPasteboard].string = gLog; } @catch (NSException *e) {} }
 
-static int gCalls = 0;
-
-// 恒返回 YES
-static BOOL z_verifySignature(SecKeyRef key, SecKeyAlgorithm alg,
-                              CFDataRef signedData, CFDataRef signature,
-                              CFErrorRef *error) {
-    gCalls++;
-    QZAdd(@"[VERIFY] #%d alg=%@ data=%luB sig=%luB -> YES",
-          gCalls,
-          alg ? (__bridge NSString *)alg : @"(nil)",
-          (unsigned long)(signedData ? CFDataGetLength(signedData) : 0),
-          (unsigned long)(signature ? CFDataGetLength(signature) : 0));
-    if (error) *error = NULL;
-    return YES;
+static uintptr_t QZImg(const char *needle) {
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strcasestr(nm, needle)) return (uintptr_t)_dyld_get_image_header(i);
+    }
+    return 0;
+}
+static NSString *QZBT(void) {
+    uintptr_t base = QZImg("AUG") ?: QZImg("aug");
+    NSArray *a = [NSThread callStackReturnAddresses];
+    NSMutableString *s = [NSMutableString string];
+    NSUInteger n = a.count < 10 ? a.count : 10;
+    for (NSUInteger i = 0; i < n; i++) {
+        unsigned long long v = [a[i] unsignedLongLongValue] & 0xFFFFFFFFFFULL;
+        if (base && v > base && v < base + 0x1500000) [s appendFormat:@"AUG+0x%llx ", v - base];
+        else [s appendFormat:@"%llx ", v];
+    }
+    return s;
 }
 
-#define QZ_INTERPOSE(repl, orig) \
+#pragma mark - 1. 验签
+
+static int gV = 0;
+static BOOL z_verify(SecKeyRef key, SecKeyAlgorithm alg, CFDataRef data, CFDataRef sig, CFErrorRef *err) {
+    gV++;
+    QZAdd(@"[VERIFY] #%d alg=%@ data=%lu sig=%lu -> YES", gV,
+          alg ? (__bridge NSString *)alg : @"(nil)",
+          (unsigned long)(data ? CFDataGetLength(data) : 0),
+          (unsigned long)(sig ? CFDataGetLength(sig) : 0));
+    if (err) *err = NULL;
+    return YES;
+}
+#define QZ_IP(repl, orig) \
     __attribute__((used)) static struct { const void *r; const void *o; } \
     _qz_ip_##orig __attribute__((section("__DATA,__interpose"))) = \
         { (const void *)(unsigned long)&repl, (const void *)(unsigned long)&orig };
+QZ_IP(z_verify, SecKeyVerifySignature)
 
-QZ_INTERPOSE(z_verifySignature, SecKeyVerifySignature)
+#pragma mark - 2. 网络
+
+static IMP o_dtH, o_dt;
+static id z_dtH(id self, SEL _cmd, NSURLRequest *req, void (^h)(NSData *, NSURLResponse *, NSError *)) {
+    NSString *body = @"";
+    if (req.HTTPBody.length) {
+        NSString *b = [[NSString alloc] initWithData:req.HTTPBody encoding:NSUTF8StringEncoding];
+        body = b ?: [NSString stringWithFormat:@"(bin %lu)", (unsigned long)req.HTTPBody.length];
+    }
+    QZAdd(@"[HTTP] %@ %@ %@", req.HTTPMethod, req.URL.absoluteString,
+          body.length > 400 ? [body substringToIndex:400] : body);
+    void (^wrap)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+        if (d.length) {
+            NSString *s = [[NSString alloc] initWithData:[d subdataWithRange:NSMakeRange(0, MIN(d.length, 800))]
+                                                encoding:NSUTF8StringEncoding];
+            QZAdd(@"[RESP] %@ -> %@", r.URL.absoluteString, s ?: @"(bin)");
+        }
+        if (e) QZAdd(@"[ERR] %@", e.localizedDescription);
+        if (h) h(d, r, e);
+    };
+    return ((id (*)(id, SEL, NSURLRequest *, id))o_dtH)(self, _cmd, req, wrap);
+}
+static id z_dt(id self, SEL _cmd, NSURLRequest *req) {
+    QZAdd(@"[HTTP-T] %@ %@", req.HTTPMethod, req.URL.absoluteString);
+    return ((id (*)(id, SEL, NSURLRequest *))o_dt)(self, _cmd, req);
+}
+
+#pragma mark - 3. 弹窗
+
+static IMP o_alert;
+static id z_alert(id self, SEL _cmd, NSString *t, NSString *m, NSInteger st) {
+    QZAdd(@"[ALERT] %@ | %@  BT: %@", t, m, QZBT());
+    return ((id (*)(id, SEL, NSString *, NSString *, NSInteger))o_alert)(self, _cmd, t, m, st);
+}
+
+#pragma mark - 4. 钥匙串 / 默认值
+
+static void QZDumpKeychain(void) {
+    void *h = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY);
+    if (!h) return;
+    OSStatus (*copyM)(CFDictionaryRef, CFTypeRef *) = (OSStatus (*)(CFDictionaryRef, CFTypeRef *))dlsym(h, "SecItemCopyMatching");
+    CFStringRef *pClass = (CFStringRef *)dlsym(h, "kSecClass");
+    CFStringRef *pAttr  = (CFStringRef *)dlsym(h, "kSecAttrService");
+    CFStringRef *pAcct  = (CFStringRef *)dlsym(h, "kSecAttrAccount");
+    CFStringRef *pData  = (CFStringRef *)dlsym(h, "kSecReturnData");
+    CFStringRef *pAttrs = (CFStringRef *)dlsym(h, "kSecReturnAttributes");
+    CFStringRef *pAll   = (CFStringRef *)dlsym(h, "kSecMatchLimit");
+    CFStringRef *pAllV  = (CFStringRef *)dlsym(h, "kSecMatchLimitAll");
+    CFStringRef *pGenPw = (CFStringRef *)dlsym(h, "kSecClassGenericPassword");
+    if (!copyM || !pClass || !pGenPw) return;
+    NSMutableDictionary *q = [NSMutableDictionary dictionary];
+    q[(__bridge id)*pClass] = (__bridge id)*pGenPw;
+    if (pAttrs) q[(__bridge id)*pAttrs] = @YES;
+    if (pData)  q[(__bridge id)*pData]  = @YES;
+    if (pAll && pAllV) q[(__bridge id)*pAll] = (__bridge id)*pAllV;
+    CFTypeRef res = NULL;
+    OSStatus st = copyM((__bridge CFDictionaryRef)q, &res);
+    QZAdd(@"=== 钥匙串 status=%d ===", (int)st);
+    if (st == 0 && res) {
+        NSArray *items = (__bridge_transfer NSArray *)res;
+        for (NSDictionary *it in items) {
+            if (![it isKindOfClass:[NSDictionary class]]) continue;
+            id svc = pAttr ? it[(__bridge id)*pAttr] : nil;
+            id acc = pAcct ? it[(__bridge id)*pAcct] : nil;
+            id dat = it[(__bridge id)*pData];
+            NSString *val = @"";
+            if ([dat isKindOfClass:[NSData class]])
+                val = [[NSString alloc] initWithData:dat encoding:NSUTF8StringEncoding] ?: @"(bin)";
+            QZAdd(@"  svc=%@ acc=%@ = %@", svc, acc, val);
+        }
+    }
+    dlclose(h);
+}
+
+static void QZDumpDefaults(void) {
+    NSDictionary *d = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+    NSMutableString *hit = [NSMutableString stringWithString:@"=== 授权相关键 ==="];
+    for (id k in d) {
+        if (![k isKindOfClass:[NSString class]]) continue;
+        NSString *lk = [(NSString *)k lowercaseString];
+        if ([lk containsString:@"licen"] || [lk containsString:@"menu"] || [lk containsString:@"unlock"] ||
+            [lk containsString:@"expire"] || [lk containsString:@"auth"] || [lk containsString:@"card"] ||
+            [lk containsString:@"token"] || [lk containsString:@"vip"] || [lk containsString:@"aug"])
+            [hit appendFormat:@"\n  %@ = %@", k, d[k]];
+    }
+    QZAdd(@"%@", hit);
+}
 
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ82 ctor  (SecKeyVerifySignature -> always YES)");
+        QZAdd(@"QZ83 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
+
+        Method m = class_getInstanceMethod(NSClassFromString(@"NSURLSession"),
+                                           @selector(dataTaskWithRequest:completionHandler:));
+        if (m) { o_dtH = method_getImplementation(m); method_setImplementation(m, (IMP)z_dtH); }
+        Method m2 = class_getInstanceMethod(NSClassFromString(@"NSURLSession"), @selector(dataTaskWithRequest:));
+        if (m2) { o_dt = method_getImplementation(m2); method_setImplementation(m2, (IMP)z_dt); }
+        Method a = class_getClassMethod(NSClassFromString(@"UIAlertController"),
+                                        @selector(alertControllerWithTitle:message:preferredStyle:));
+        if (a) { o_alert = method_getImplementation(a); method_setImplementation(a, (IMP)z_alert); }
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ @autoreleasepool { QZDumpDefaults(); QZDumpKeychain(); } });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(40 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ @autoreleasepool { QZDumpDefaults(); QZDumpKeychain(); QZClip(); } });
     }
 }
