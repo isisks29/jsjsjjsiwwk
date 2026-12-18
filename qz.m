@@ -1,4 +1,4 @@
-// ===== qz.m  v88  (2026-12-19)  AUG.dylib · 自动点验证 + 自动关失败弹窗 + 读 placeholder =====
+// ===== qz.m  v89  (2026-12-19)  AUG.dylib · 只试 1 次，抓 CC_SHA256 / CCCrypt =====
 // v82 的结果：只看到 "QZ82 ctor"，一条 [VERIFY] 都没有 → SecKeyVerifySignature
 //            在"还没输入卡密"的时候根本没被调用。
 // 所以这一版把整条链一次抓完：
@@ -9,7 +9,7 @@
 //   5. 钥匙串全部条目（dlopen Security，不改链接参数）
 //   6. NSUserDefaults 里授权相关键
 // 编译：-framework Foundation -framework UIKit -framework Security
-// 首行日志应为：QZ88 ctor
+// 首行日志应为：QZ89 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -151,6 +151,52 @@ static id z_dt(id self, SEL _cmd, NSURLRequest *req) {
     (void)req; return nil;
 }
 
+#pragma mark - 2.5 密码学钩子（卡密大概率被 hash 或加密）
+
+#import <CommonCrypto/CommonCryptor.h>
+static int gHashN = 0, gCryptN = 0;
+
+static NSString *QZHex(const void *p, size_t n) {
+    const unsigned char *b = (const unsigned char *)p;
+    NSMutableString *s = [NSMutableString string];
+    size_t k = n < 64 ? n : 64;
+    for (size_t i = 0; i < k; i++) [s appendFormat:@"%02x", b[i]];
+    return s;
+}
+
+static unsigned char *z_sha256(const void *data, CC_LONG len, unsigned char *md) {
+    typedef unsigned char *(*Fn)(const void *, CC_LONG, unsigned char *);
+    static Fn real = NULL;
+    if (!real) real = (Fn)dlsym(RTLD_DEFAULT, "CC_SHA256");
+    gHashN++;
+    NSString *hex = QZHex(data, len);
+    unsigned char *r = real ? real(data, len, md) : md;
+    QZAdd(@"[SHA256] #%d len=%u in=%s out=%s", gHashN, (unsigned)len,
+          hex.UTF8String, md ? QZHex(md, 32).UTF8String : "-");
+    return r;
+}
+
+static CCCryptorStatus z_cccrypt(CCOperation op, CCAlgorithm alg, CCOptions opt,
+                                 const void *key, size_t keyLen, const void *iv,
+                                 const void *in, size_t inLen, void *out, size_t outAvail, size_t *outMoved) {
+    typedef CCCryptorStatus (*Fn)(CCOperation, CCAlgorithm, CCOptions, const void *, size_t,
+                                  const void *, const void *, size_t, void *, size_t, size_t *);
+    static Fn real = NULL;
+    if (!real) real = (Fn)dlsym(RTLD_DEFAULT, "CCCrypt");
+    gCryptN++;
+    QZAdd(@"[CCCrypt] #%d op=%u alg=%u keyLen=%zu key=%s iv=%s inLen=%zu in=%s",
+          gCryptN, (unsigned)op, (unsigned)alg, keyLen,
+          key ? QZHex(key, keyLen).UTF8String : "-",
+          iv ? QZHex(iv, 16).UTF8String : "-",
+          inLen, in ? QZHex(in, inLen).UTF8String : "-");
+    CCCryptorStatus r = real ? real(op, alg, opt, key, keyLen, iv, in, inLen, out, outAvail, outMoved) : -1;
+    if (outMoved && *outMoved) QZAdd(@"[CCCrypt] out=%s", QZHex(out, *outMoved).UTF8String);
+    return r;
+}
+
+QZ_IP(z_sha256, CC_SHA256)
+QZ_IP(z_cccrypt, CCCrypt)
+
 #pragma mark - 3. 弹窗
 
 static IMP o_alert;
@@ -214,7 +260,8 @@ static void QZProbeOnce(void) {
     if (![title containsString:@"授权"] && ![title containsString:@"卡密"]) return;
 
     if (!gCands) {
-        gCands = @[@"11111111", @"AAAAAAAA", @"12345678", @"1234567890", @"aaaaaaaa",
+        gCands = @[@"11111111", /* 只试一个 */];
+        if (0) gCands = @[@"11111111", @"AAAAAAAA", @"12345678", @"1234567890", @"aaaaaaaa",
                    @"AAAA-AAAA-AAAA-AAAA", @"A1B2C3D4", @"00000000", @"88888888", @"66666666",
                    @"1234567890123456", @"AAAAAAAAAAAAAAAA", @"1", @"12", @"123", @"1234",
                    @"12345", @"123456", @"1234567", @"A1B2C3D4E5F6G7H8"];
@@ -293,7 +340,7 @@ static void QZDumpDefaults(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ88 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
+        QZAdd(@"QZ89 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
 
         // HTTP/socket 采集已关闭（本地验证，用不上，还撑长日志）
         Method a = class_getClassMethod(NSClassFromString(@"UIAlertController"),
@@ -302,7 +349,7 @@ static void QZInit(void) {
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ @autoreleasepool { QZDumpDefaults(); QZDumpKeychain(); } });
-        for (int i = 0; i < 100; i++) {
+        for (int i = 0; i < 3; i++) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((5 + i * 1.5) * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ @autoreleasepool { QZProbeOnce(); } });
         }
