@@ -1,4 +1,4 @@
-// ===== qz.m  v83  (2026-12-18)  AUG.dylib 授权流程 · 一次抓全 =====
+// ===== qz.m  v84  (2026-12-19)  AUG.dylib 授权流程 · 加 socket 抓包 =====
 // v82 的结果：只看到 "QZ82 ctor"，一条 [VERIFY] 都没有 → SecKeyVerifySignature
 //            在"还没输入卡密"的时候根本没被调用。
 // 所以这一版把整条链一次抓完：
@@ -9,7 +9,7 @@
 //   5. 钥匙串全部条目（dlopen Security，不改链接参数）
 //   6. NSUserDefaults 里授权相关键
 // 编译：-framework Foundation -framework UIKit -framework Security
-// 首行日志应为：QZ83 ctor
+// 首行日志应为：QZ84 ctor
 // ===================================
 
 #import <Foundation/Foundation.h>
@@ -21,6 +21,10 @@
 #import <string.h>
 #import <dispatch/dispatch.h>
 #import <UIKit/UIPasteboard.h>
+#import <sys/socket.h>
+#import <sys/syscall.h>
+#import <unistd.h>
+#import <sys/uio.h>
 
 static NSMutableString *gLog = nil;
 static void QZClip(void);
@@ -72,6 +76,59 @@ static BOOL z_verify(SecKeyRef key, SecKeyAlgorithm alg, CFDataRef data, CFDataR
     _qz_ip_##orig __attribute__((section("__DATA,__interpose"))) = \
         { (const void *)(unsigned long)&repl, (const void *)(unsigned long)&orig };
 QZ_IP(z_verify, SecKeyVerifySignature)
+
+#pragma mark - 1.5 socket 抓包（AUG 的授权走的是裸 socket，不走 NSURLSession）
+
+#ifdef SYS_recvfrom
+static int gSockCount = 0;
+
+static void QZSockLog(const char *dir, int fd, const void *buf, size_t n) {
+    if (n == 0 || n > 65536 || gSockCount > 120) return;
+    const unsigned char *p = (const unsigned char *)buf;
+    // 只记可疑的：明文 HTTP/JSON，或长度 8~400 的高熵二进制
+    size_t lim = n < 512 ? n : 512, printable = 0;
+    for (size_t i = 0; i < lim; i++) if (p[i] >= 0x20 && p[i] < 0x7f) printable++;
+    BOOL httpish = (n >= 4) && (p[0] == 'H' || p[0] == 'G' || p[0] == 'P' || p[0] == '{');
+    BOOL hent = (n >= 8 && n <= 400 && printable * 100 / lim < 40);
+    if (!httpish && !hent) return;
+    gSockCount++;
+    size_t keep = n < 256 ? n : 256;
+    NSMutableString *h = [NSMutableString string];
+    for (size_t i = 0; i < keep; i++) [h appendFormat:@"%02x", p[i]];
+    NSString *txt = [[NSString alloc] initWithBytes:p length:keep encoding:NSUTF8StringEncoding];
+    QZAdd(@"[%s fd=%d len=%zu] %@\n   hex: %@", dir, fd, n, txt ?: @"(bin)", h);
+}
+
+static ssize_t z_recv(int fd, void *buf, size_t len, int flags) {
+    ssize_t n = (ssize_t)syscall(SYS_recvfrom, fd, buf, len, flags, 0, 0);
+    if (n > 0) @autoreleasepool { QZSockLog("RESP", fd, buf, (size_t)n); }
+    return n;
+}
+static ssize_t z_send(int fd, const void *buf, size_t len, int flags) {
+    if (len > 0) @autoreleasepool { QZSockLog("REQ", fd, buf, len); }
+    return (ssize_t)syscall(SYS_sendto, fd, buf, len, flags, 0, 0);
+}
+static ssize_t z_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *a, socklen_t *al) {
+    ssize_t n = (ssize_t)syscall(SYS_recvfrom, fd, buf, len, flags, a, al);
+    if (n > 0) @autoreleasepool { QZSockLog("RESP4", fd, buf, (size_t)n); }
+    return n;
+}
+static ssize_t z_sendto(int fd, const void *buf, size_t len, int flags, const struct sockaddr *a, socklen_t al) {
+    if (len > 0) @autoreleasepool { QZSockLog("REQ4", fd, buf, len); }
+    return (ssize_t)syscall(SYS_sendto, fd, buf, len, flags, a, al);
+}
+static ssize_t z_read(int fd, void *buf, size_t len) {
+    ssize_t n = (ssize_t)syscall(SYS_read, fd, buf, len);
+    if (n > 0) @autoreleasepool { QZSockLog("READ", fd, buf, (size_t)n); }
+    return n;
+}
+
+QZ_IP(z_recv, recv)
+QZ_IP(z_read, read)
+QZ_IP(z_send, send)
+QZ_IP(z_recvfrom, recvfrom)
+QZ_IP(z_sendto, sendto)
+#endif
 
 #pragma mark - 2. 网络
 
@@ -164,7 +221,7 @@ static void QZDumpDefaults(void) {
 __attribute__((constructor))
 static void QZInit(void) {
     @autoreleasepool {
-        QZAdd(@"QZ83 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
+        QZAdd(@"QZ84 ctor  AUG=0x%lx", (unsigned long)QZImg("AUG"));
 
         Method m = class_getInstanceMethod(NSClassFromString(@"NSURLSession"),
                                            @selector(dataTaskWithRequest:completionHandler:));
