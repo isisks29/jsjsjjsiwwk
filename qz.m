@@ -7,15 +7,15 @@
 typedef unsigned int uint32_t;
 typedef unsigned long uint64_t;
 typedef signed char BOOL;
-typedef void *id;
-typedef void *SEL;
+typedef void *qobj;
+typedef void *qsel;
 typedef unsigned long size_t;
 
-extern id objc_getClass(const char *name);
-extern SEL sel_registerName(const char *name);
-extern void *class_getInstanceMethod(id cls, SEL sel);
+extern qobj objc_getClass(const char *name);
+extern qsel sel_registerName(const char *name);
+extern void *class_getInstanceMethod(qobj cls, qsel sel);
 extern void *method_setImplementation(void *method, void *imp);
-extern void objc_msgSend(void);
+extern qobj objc_msgSend(qobj self, qsel op, ...);
 extern void _dyld_register_func_for_add_image(void (*func)(const void *, long));
 extern uint32_t _dyld_image_count(void);
 extern const char *_dyld_get_image_name(uint32_t idx);
@@ -66,27 +66,27 @@ static int has_sub(const char *s, const char *sub)
     return 0;
 }
 
-static const char *desc(id obj)
+static const char *desc(qobj obj)
 {
     if (!obj) return "(nil)";
-    SEL ds = sel_registerName("description");
-    id d = ((id (*)(id, SEL))(void *)&objc_msgSend)(obj, ds);
+    qsel ds = sel_registerName("description");
+    qobj d = ((qobj (*)(qobj, qsel))(void *)&objc_msgSend)(obj, ds);
     if (!d) return "(no-desc)";
-    SEL us = sel_registerName("UTF8String");
-    const char *p = ((const char *(*)(id, SEL))(void *)&objc_msgSend)(d, us);
+    qsel us = sel_registerName("UTF8String");
+    const char *p = ((const char *(*)(qobj, qsel))(void *)&objc_msgSend)(d, us);
     return p ? p : "(non-utf8)";
 }
 
 // -------------------------------------------------------------- originals ----
-static void (*orig_submit)(id, SEL, id) = NULLP;
-static void (*orig_result)(id, SEL, id, id) = NULLP;
-static void (*orig_tick)(id, SEL) = NULLP;
+static void (*orig_submit)(qobj, qsel, qobj) = NULLP;
+static void (*orig_result)(qobj, qsel, qobj, qobj) = NULLP;
+static void (*orig_tick)(qobj, qsel) = NULLP;
 
 static volatile int g_submit_cnt = 0;
 static volatile int g_result_cnt = 0;
 static volatile int g_tick_cnt = 0;
 
-static void wrap_submit(id self, SEL cmd, id key)
+static void wrap_submit(qobj self, qsel cmd, qobj key)
 {
     int n = __sync_add_and_fetch(&g_submit_cnt, 1);
     if (n <= 6) app("[submit] #%d self=%p keylen=%lu key=%.64s\n", n, self,
@@ -94,7 +94,7 @@ static void wrap_submit(id self, SEL cmd, id key)
     if (orig_submit) orig_submit(self, cmd, key);
 }
 
-static void wrap_result(id self, SEL cmd, id a, id b)
+static void wrap_result(qobj self, qsel cmd, qobj a, qobj b)
 {
     int n = __sync_add_and_fetch(&g_result_cnt, 1);
     if (n <= 6) app("[result] #%d a=%s | b=%s\n", n,
@@ -102,7 +102,7 @@ static void wrap_result(id self, SEL cmd, id a, id b)
     if (orig_result) orig_result(self, cmd, a, b);
 }
 
-static void wrap_tick(id self, SEL cmd)
+static void wrap_tick(qobj self, qsel cmd)
 {
     int n = __sync_add_and_fetch(&g_tick_cnt, 1);
     if (n <= 4) app("[tick] #%d self=%p\n", n, self);
@@ -111,39 +111,39 @@ static void wrap_tick(id self, SEL cmd)
 
 // ------------------------------------------- _0xA7F3B2E9 property probes ----
 // 11 setters (types from the class listing) + the 2 BOOL getters.
-static void (*o_set_70b)(id, SEL, id);
-static void (*o_set_e81)(id, SEL, BOOL);
-static void (*o_set_7cf)(id, SEL, double);
-static void (*o_set_be2)(id, SEL, id);
-static void (*o_set_beb)(id, SEL, long long);
-static void (*o_set_6c4)(id, SEL, double);
-static void (*o_set_5d1)(id, SEL, double);
-static void (*o_set_a84)(id, SEL, id);
-static void (*o_set_df9)(id, SEL, BOOL);
-static void (*o_set_7e0)(id, SEL, double);
-static void (*o_set_142)(id, SEL, double);
+static void (*o_set_70b)(qobj, qsel, qobj);
+static void (*o_set_e81)(qobj, qsel, BOOL);
+static void (*o_set_7cf)(qobj, qsel, double);
+static void (*o_set_be2)(qobj, qsel, qobj);
+static void (*o_set_beb)(qobj, qsel, long long);
+static void (*o_set_6c4)(qobj, qsel, double);
+static void (*o_set_5d1)(qobj, qsel, double);
+static void (*o_set_a84)(qobj, qsel, qobj);
+static void (*o_set_df9)(qobj, qsel, BOOL);
+static void (*o_set_7e0)(qobj, qsel, double);
+static void (*o_set_142)(qobj, qsel, double);
 static volatile int g_set_cnt[11];
 
 #define SET_OBJ(IDX, NAME, FN, ORIG) \
-    static void FN(id s, SEL c, id v) { \
+    static void FN(qobj s, qsel c, qobj v) { \
         int n = __sync_add_and_fetch(&g_set_cnt[IDX], 1); \
         if (n <= 3) app("[set] " NAME "=%s\n", desc(v)); \
         if (ORIG) ORIG(s, c, v); \
     }
 #define SET_BOOL(IDX, NAME, FN, ORIG) \
-    static void FN(id s, SEL c, BOOL v) { \
+    static void FN(qobj s, qsel c, BOOL v) { \
         int n = __sync_add_and_fetch(&g_set_cnt[IDX], 1); \
         if (n <= 3) app("[set] " NAME "=%d\n", (int)(v != 0)); \
         if (ORIG) ORIG(s, c, v); \
     }
 #define SET_DBL(IDX, NAME, FN, ORIG) \
-    static void FN(id s, SEL c, double v) { \
+    static void FN(qobj s, qsel c, double v) { \
         int n = __sync_add_and_fetch(&g_set_cnt[IDX], 1); \
         if (n <= 3) app("[set] " NAME "=%.6g\n", v); \
         if (ORIG) ORIG(s, c, v); \
     }
 #define SET_LL(IDX, NAME, FN, ORIG) \
-    static void FN(id s, SEL c, long long v) { \
+    static void FN(qobj s, qsel c, long long v) { \
         int n = __sync_add_and_fetch(&g_set_cnt[IDX], 1); \
         if (n <= 3) app("[set] " NAME "=%lld\n", v); \
         if (ORIG) ORIG(s, c, v); \
@@ -161,18 +161,18 @@ SET_BOOL(8, "vdf90d62172d013", w_set_df9, o_set_df9)
 SET_DBL(9, "v7e0181f9970366", w_set_7e0, o_set_7e0)
 SET_DBL(10, "v142c34ab2e49b1", w_set_142, o_set_142)
 
-static BOOL (*o_get_e81)(id, SEL);
-static BOOL (*o_get_df9)(id, SEL);
+static BOOL (*o_get_e81)(qobj, qsel);
+static BOOL (*o_get_df9)(qobj, qsel);
 static volatile int g_get_e81, g_get_df9;
 
-static BOOL w_get_e81(id s, SEL c)
+static BOOL w_get_e81(qobj s, qsel c)
 {
     int n = __sync_add_and_fetch(&g_get_e81, 1);
     BOOL r = o_get_e81 ? o_get_e81(s, c) : 0;
     if (n <= 3) app("[get] ve812ee3e3eb4d9 -> %d\n", (int)(r != 0));
     return r;
 }
-static BOOL w_get_df9(id s, SEL c)
+static BOOL w_get_df9(qobj s, qsel c)
 {
     int n = __sync_add_and_fetch(&g_get_df9, 1);
     BOOL r = o_get_df9 ? o_get_df9(s, c) : 0;
@@ -186,9 +186,9 @@ static volatile int g_reporter_started = 0;
 
 static void *do_hook(const char *clsname, const char *selname, void *repl)
 {
-    id cls = objc_getClass(clsname);
+    qobj cls = objc_getClass(clsname);
     if (!cls) return NULLP;
-    SEL sel = sel_registerName(selname);
+    qsel sel = sel_registerName(selname);
     if (!sel) return NULLP;
     void *m = class_getInstanceMethod(cls, sel);
     if (!m) return NULLP;
@@ -198,31 +198,31 @@ static void *do_hook(const char *clsname, const char *selname, void *repl)
 static void install_all(void)
 {
     if (g_state & 1) return;
-    id cls = objc_getClass("_0x2F9C7E14");
+    qobj cls = objc_getClass("_0x2F9C7E14");
     if (!cls) return;
     void *a = do_hook("_0x2F9C7E14", "v59341b48b7a63c:", (void *)&wrap_submit);
     void *b = do_hook("_0x2F9C7E14", "v470d683f8c0e8f:endTime:", (void *)&wrap_result);
     void *c = do_hook("_0x2F9C7E14", "va2429730c25654", (void *)&wrap_tick);
     if (!a && !b && !c) return;
-    orig_submit = (void (*)(id, SEL, id))a;
-    orig_result = (void (*)(id, SEL, id, id))b;
-    orig_tick = (void (*)(id, SEL))c;
+    orig_submit = (void (*)(qobj, qsel, qobj))a;
+    orig_result = (void (*)(qobj, qsel, qobj, qobj))b;
+    orig_tick = (void (*)(qobj, qsel))c;
     g_state |= 1;
     app("[install] _0x2F9C7E14 submit=%p result=%p tick=%p\n", a, b, c);
 
-    o_set_70b = (void (*)(id, SEL, id))do_hook("_0xA7F3B2E9", "setV70b459a80cae67:", (void *)&w_set_70b);
-    o_set_e81 = (void (*)(id, SEL, BOOL))do_hook("_0xA7F3B2E9", "setVe812ee3e3eb4d9:", (void *)&w_set_e81);
-    o_set_7cf = (void (*)(id, SEL, double))do_hook("_0xA7F3B2E9", "setV7cf20e8503bfc7:", (void *)&w_set_7cf);
-    o_set_be2 = (void (*)(id, SEL, id))do_hook("_0xA7F3B2E9", "setVbe224f470daac1:", (void *)&w_set_be2);
-    o_set_beb = (void (*)(id, SEL, long long))do_hook("_0xA7F3B2E9", "setVbeb11960684636:", (void *)&w_set_beb);
-    o_set_6c4 = (void (*)(id, SEL, double))do_hook("_0xA7F3B2E9", "setV6c41f643650233:", (void *)&w_set_6c4);
-    o_set_5d1 = (void (*)(id, SEL, double))do_hook("_0xA7F3B2E9", "setV5d1c41cfcc8651:", (void *)&w_set_5d1);
-    o_set_a84 = (void (*)(id, SEL, id))do_hook("_0xA7F3B2E9", "setVa845342ea7503b:", (void *)&w_set_a84);
-    o_set_df9 = (void (*)(id, SEL, BOOL))do_hook("_0xA7F3B2E9", "setVdf90d62172d013:", (void *)&w_set_df9);
-    o_set_7e0 = (void (*)(id, SEL, double))do_hook("_0xA7F3B2E9", "setV7e0181f9970366:", (void *)&w_set_7e0);
-    o_set_142 = (void (*)(id, SEL, double))do_hook("_0xA7F3B2E9", "setV142c34ab2e49b1:", (void *)&w_set_142);
-    o_get_e81 = (BOOL (*)(id, SEL))do_hook("_0xA7F3B2E9", "ve812ee3e3eb4d9", (void *)&w_get_e81);
-    o_get_df9 = (BOOL (*)(id, SEL))do_hook("_0xA7F3B2E9", "vdf90d62172d013", (void *)&w_get_df9);
+    o_set_70b = (void (*)(qobj, qsel, qobj))do_hook("_0xA7F3B2E9", "setV70b459a80cae67:", (void *)&w_set_70b);
+    o_set_e81 = (void (*)(qobj, qsel, BOOL))do_hook("_0xA7F3B2E9", "setVe812ee3e3eb4d9:", (void *)&w_set_e81);
+    o_set_7cf = (void (*)(qobj, qsel, double))do_hook("_0xA7F3B2E9", "setV7cf20e8503bfc7:", (void *)&w_set_7cf);
+    o_set_be2 = (void (*)(qobj, qsel, qobj))do_hook("_0xA7F3B2E9", "setVbe224f470daac1:", (void *)&w_set_be2);
+    o_set_beb = (void (*)(qobj, qsel, long long))do_hook("_0xA7F3B2E9", "setVbeb11960684636:", (void *)&w_set_beb);
+    o_set_6c4 = (void (*)(qobj, qsel, double))do_hook("_0xA7F3B2E9", "setV6c41f643650233:", (void *)&w_set_6c4);
+    o_set_5d1 = (void (*)(qobj, qsel, double))do_hook("_0xA7F3B2E9", "setV5d1c41cfcc8651:", (void *)&w_set_5d1);
+    o_set_a84 = (void (*)(qobj, qsel, qobj))do_hook("_0xA7F3B2E9", "setVa845342ea7503b:", (void *)&w_set_a84);
+    o_set_df9 = (void (*)(qobj, qsel, BOOL))do_hook("_0xA7F3B2E9", "setVdf90d62172d013:", (void *)&w_set_df9);
+    o_set_7e0 = (void (*)(qobj, qsel, double))do_hook("_0xA7F3B2E9", "setV7e0181f9970366:", (void *)&w_set_7e0);
+    o_set_142 = (void (*)(qobj, qsel, double))do_hook("_0xA7F3B2E9", "setV142c34ab2e49b1:", (void *)&w_set_142);
+    o_get_e81 = (BOOL (*)(qobj, qsel))do_hook("_0xA7F3B2E9", "ve812ee3e3eb4d9", (void *)&w_get_e81);
+    o_get_df9 = (BOOL (*)(qobj, qsel))do_hook("_0xA7F3B2E9", "vdf90d62172d013", (void *)&w_get_df9);
     app("[install] _0xA7F3B2E9 setters hooked\n");
 }
 
@@ -266,9 +266,9 @@ static void publish(void)
         g_set_cnt[6], g_set_cnt[7], g_set_cnt[8], g_set_cnt[9], g_set_cnt[10]);
 
     // singleton memory snapshot
-    id cls2 = objc_getClass("_0xA7F3B2E9");
-    id inst = NULLP;
-    if (cls2) inst = ((id (*)(id, SEL))(void *)&objc_msgSend)(cls2, sel_registerName("sharedInstance"));
+    qobj cls2 = objc_getClass("_0xA7F3B2E9");
+    qobj inst = NULLP;
+    if (cls2) inst = ((qobj (*)(qobj, qsel))(void *)&objc_msgSend)(cls2, sel_registerName("sharedInstance"));
     ADD("[singleton] cls=%p inst=%p\n[mem] ", cls2, inst);
     if (inst) {
         const unsigned char *m = (const unsigned char *)inst;
@@ -277,10 +277,10 @@ static void publish(void)
     ADD("\n");
 
     // NSUserDefaults summary
-    id udcls = objc_getClass("NSUserDefaults");
+    qobj udcls = objc_getClass("NSUserDefaults");
     if (udcls) {
-        id ud = ((id (*)(id, SEL))(void *)&objc_msgSend)(udcls, sel_registerName("standardUserDefaults"));
-        id dict = ud ? ((id (*)(id, SEL))(void *)&objc_msgSend)(ud, sel_registerName("dictionaryRepresentation")) : NULLP;
+        qobj ud = ((qobj (*)(qobj, qsel))(void *)&objc_msgSend)(udcls, sel_registerName("standardUserDefaults"));
+        qobj dict = ud ? ((qobj (*)(qobj, qsel))(void *)&objc_msgSend)(ud, sel_registerName("dictionaryRepresentation")) : NULLP;
         ADD("[defaults] %s\n", dict ? desc(dict) : "nil");
     }
 
@@ -290,13 +290,13 @@ static void publish(void)
     for (int i = 0; i < len; i++) *p++ = g_log[i];
     *p = 0;
 
-    id ns = ((id (*)(id, SEL, const char *))(void *)&objc_msgSend)(
+    qobj ns = ((qobj (*)(qobj, qsel, const char *))(void *)&objc_msgSend)(
         objc_getClass("NSString"), sel_registerName("stringWithUTF8String:"), g_out);
     if (!ns) return;
-    id pb = ((id (*)(id, SEL))(void *)&objc_msgSend)(
+    qobj pb = ((qobj (*)(qobj, qsel))(void *)&objc_msgSend)(
         objc_getClass("UIPasteboard"), sel_registerName("generalPasteboard"));
     if (pb) {
-        ((void (*)(id, SEL, id))(void *)&objc_msgSend)(pb, sel_registerName("setString:"), ns);
+        ((void (*)(qobj, qsel, qobj))(void *)&objc_msgSend)(pb, sel_registerName("setString:"), ns);
     }
 }
 
