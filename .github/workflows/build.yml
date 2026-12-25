@@ -6,7 +6,7 @@ on:
       source:
         description: "要编译的 ObjC 源文件(仓库内相对路径)"
         required: false
-        default: "qz.m"
+        default: "StarBypass.m"
       xcode:
         description: "Xcode 版本(留空用默认, 如 16.4)"
         required: false
@@ -39,7 +39,7 @@ jobs:
 
       - name: Compile dynamic library (arm64, ObjC, ARC)
         run: |
-          SRC="${{ inputs.source != '' && inputs.source || 'qz.m' }}"
+          SRC="${{ inputs.source != '' && inputs.source || 'StarBypass.m' }}"
           test -f "$SRC" || { echo "source not found: $SRC"; exit 1; }
           case "$SRC" in
             *.m) EXTRA="-fobjc-arc" ;;
@@ -55,19 +55,19 @@ jobs:
             -framework Security \
             -Wno-deprecated-declarations \
             $EXTRA \
-            -o qz.dylib \
+            -o StarBypass.dylib \
             "$SRC"
-          ls -lh qz.dylib
-          file qz.dylib
+          ls -lh StarBypass.dylib
+          file StarBypass.dylib
 
       - name: Ad-hoc sign
-        run: codesign --force --sign - qz.dylib
+        run: codesign --force --sign - StarBypass.dylib
 
       - name: Upload artifact (zip)
         uses: actions/upload-artifact@v4
         with:
-          name: qz.dylib
-          path: qz.dylib
+          name: StarBypass.dylib
+          path: StarBypass.dylib
           if-no-files-found: error
 
       - name: Publish direct .dylib asset
